@@ -1,0 +1,44 @@
+import { prisma } from "../db/prisma";
+import { ORDER_STATUS } from "../constants";
+import { pushOutbox } from "../sync/outbox";
+
+export async function updateOrderStatus(
+  orderId: string,
+  nextStatus: string
+) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  const validFlow: Record<string, string[]> = {
+    [ORDER_STATUS.CREATED]: [ORDER_STATUS.PREPARING],
+    [ORDER_STATUS.PREPARING]: [ORDER_STATUS.READY],
+    [ORDER_STATUS.READY]: [ORDER_STATUS.COMPLETED],
+  };
+
+  const allowedNext = validFlow[order.status] || [];
+
+  if (!allowedNext.includes(nextStatus)) {
+    throw new Error(
+      `Invalid status transition from ${order.status} to ${nextStatus}`
+    );
+  }
+
+  const updated = await prisma.order.update({
+    where: { id: orderId },
+    data: { status: nextStatus },
+  });
+
+  await pushOutbox({
+    entityType: "ORDER",
+    entityId: orderId,
+    action: "STATUS_CHANGE",
+    payload: updated,
+  });
+
+  return updated;
+}
