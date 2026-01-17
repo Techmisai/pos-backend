@@ -3,9 +3,9 @@ import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
 
 export async function cancelOrder(orderId: string, reason: string) {
-  if (!reason || reason.trim().length < 5) {
-    throw new Error("Cancellation reason required");
-  }
+  // if (!reason || reason.trim().length < 5) {
+  //   throw new Error("Cancellation reason required");
+  // }
 
   const order = await prisma.order.findUnique({
     where: { id: orderId },
@@ -22,6 +22,16 @@ export async function cancelOrder(orderId: string, reason: string) {
     where: { id: orderId },
     data: { status: ORDER_STATUS.CANCELLED },
   });
+
+  if (cancelled.orderType === "DINE_IN" && cancelled.tableNo) {
+    await prisma.table.updateMany({
+      where: {
+        name: cancelled.tableNo,
+        status: { not: "MAINTENANCE" },
+      },
+      data: { status: "FREE" },
+    });
+  }
 
   await prisma.auditLog.create({
     data: {

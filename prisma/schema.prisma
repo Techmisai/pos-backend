@@ -52,6 +52,8 @@ model OrderItem {
 
   order      Order    @relation(fields: [orderId], references: [id])
   menuItem   MenuItem @relation(fields: [menuItemId], references: [id])
+
+  @@unique([orderId, menuItemId])
 }
 
 model AuditLog {
@@ -66,11 +68,13 @@ model Bill {
   id        String   @id @default(uuid())
   orderId   String
   total     Int
-  status    String   // UNPAID / PARTIAL / PAID
+  status    String   // UNPAID | PAID | CANCELLED
   createdAt DateTime @default(now())
 
   order     Order    @relation(fields: [orderId], references: [id])
   payments  Payment[]
+
+  @@index([orderId])
 }
 
 model Payment {
@@ -104,4 +108,13 @@ model SyncOutbox {
   lastError   String?
   createdAt   DateTime @default(now())
   sentAt      DateTime?
+}
+
+model Table {
+  id        String   @id @default(uuid())
+  name      String   @unique   // T1, T2, A1
+  capacity  Int?
+  isActive  Boolean  @default(true)
+  status    String   @default("FREE") // FREE | OCCUPIED | CLEANING | MAINTENANCE
+  createdAt DateTime @default(now())
 }

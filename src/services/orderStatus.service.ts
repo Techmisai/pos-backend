@@ -29,9 +29,23 @@ export async function updateOrderStatus(
   }
 
   const updated = await prisma.order.update({
-    where: { id: orderId },
-    data: { status: nextStatus },
-  });
+      where: { id: orderId },
+      data: { status: nextStatus },
+    });
+
+  if (
+    updated.orderType === "DINE_IN" &&
+    nextStatus === "COMPLETED" &&
+    updated.tableNo
+  ) {
+    await prisma.table.updateMany({
+      where: {
+        name: updated.tableNo,
+        status: { not: "MAINTENANCE" },
+      },
+      data: { status: "FREE" },
+    });
+  }
 
   await pushOutbox({
     entityType: "ORDER",

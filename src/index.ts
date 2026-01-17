@@ -1,4 +1,5 @@
 import express from "express";
+import cors from "cors";
 import { prisma } from "./db/prisma";
 import { ORDER_TYPES } from "./constants";
 import swaggerUi from "swagger-ui-express";
@@ -20,6 +21,7 @@ const app = express();
 const PORT = 3000;
 const API_KEY = process.env.SYNC_API_KEY;
 
+app.use(cors());
 app.use(express.json());
 app.use("/swagger", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
@@ -78,13 +80,25 @@ app.post("/orders", async (req, res) => {
 
 app.post("/orders/:orderId/items", async (req, res) => {
   const { orderId } = req.params;
-  const { menuItemId, qty, price } = req.body;
+  const { menuItemId, qty } = req.body;
+
+  if (!menuItemId || qty <= 0) {
+    return res.status(400).json({ error: "Invalid input" });
+  }
+
+  const menuItem = await prisma.menuItem.findUnique({
+    where: { id: menuItemId },
+  });
+
+  if (!menuItem || !menuItem.isEnabled) {
+    return res.status(400).json({ error: "Invalid menu item" });
+  }
 
   const item = await addItemToOrder({
     orderId,
     menuItemId,
     qty,
-    price,
+    price: menuItem.price,
   });
 
   res.json(item);
@@ -123,6 +137,35 @@ app.post("/orders/:orderId/bill", async (req, res) => {
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
+});
+
+app.get("/orders/by-table/:tableNo", async (req, res) => {
+  const { tableNo } = req.params;
+
+  const order = await prisma.order.findFirst({
+    where: {
+      tableNo,
+      status: { not: "CANCELLED" },
+    },
+    orderBy: { createdAt: "desc" },
+    include: { items: true },
+  });
+
+  res.json(order ?? null);
+});
+
+app.get("/orders/:orderId/bill", async (req, res) => {
+  const { orderId } = req.params;
+
+  const bill = await prisma.bill.findFirst({
+    where: {
+      orderId,
+      status: { not: "CANCELLED" },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  res.json(bill);
 });
 
 app.post("/bills/:billId/payments", async (req, res) => {
@@ -271,6 +314,74 @@ app.post("/sessions/switch", async (req, res) => {
   });
 
   res.json(session);
+});
+
+// ───── TABLE MANAGEMENT ─────
+
+app.post("/tables", async (req, res) => {
+  const { name, capacity } = req.body;
+
+  if (!name) {
+    return res.status(400).json({ error: "Table name required" });
+  }
+
+  const table = await prisma.table.create({
+    data: { name: name.trim(), capacity },
+  });
+
+  res.json(table);
+});
+
+app.patch("/tables/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, capacity } = req.body;
+
+  const table = await prisma.table.update({
+    where: { id },
+    data: {
+      ...(name && { name: name.trim() }),
+      ...(capacity && { capacity }),
+    },
+  });
+
+  res.json(table);
+});
+
+app.patch("/tables/:id/enable", async (req, res) => {
+  const { id } = req.params;
+  const { isActive } = req.body;
+
+  const table = await prisma.table.update({
+    where: { id },
+    data: { isActive },
+  });
+
+  res.json(table);
+});
+
+app.get("/tables", async (_req, res) => {
+  const tables = await prisma.table.findMany({
+    where: { isActive: true },
+    orderBy: { name: "asc" },
+  });
+
+  res.json(tables);
+});
+
+app.patch("/tables/:id/status", async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  if (!["FREE", "OCCUPIED", "CLEANING", "MAINTENANCE"].includes(status)) {
+    return res.status(400).json({ error: "Invalid status" });
+  }
+
+  const table = await prisma.table.update({
+    where: { id },
+    data: { status },
+  });
+
+  res.json(table);
 });
 
 // ───── REPORT MANAGEMENT ─────

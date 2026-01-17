@@ -25,21 +25,47 @@ export async function addItemToOrder(input: AddItemInput) {
     throw new Error("Cannot add items to completed/cancelled order");
   }
 
-  const item = await prisma.orderItem.create({
-    data: {
+  const existing = await prisma.orderItem.findFirst({
+    where: {
       orderId: input.orderId,
       menuItemId: input.menuItemId,
-      qty: input.qty,
-      price: input.price,
     },
   });
 
-  await pushOutbox({
-    entityType: "ORDER_ITEM",
-    entityId: item.id,
-    action: "CREATE",
-    payload: item,
-  });
+  let item;
+
+  if (existing) {
+    item = await prisma.orderItem.update({
+      where: { id: existing.id },
+      data: {
+        qty: existing.qty + input.qty,
+      },
+    });
+
+    await pushOutbox({
+      entityType: "ORDER_ITEM",
+      entityId: item.id,
+      action: "UPDATE",
+      payload: item,
+    });
+  }
+  else {
+    item = await prisma.orderItem.create({
+      data: {
+        orderId: input.orderId,
+        menuItemId: input.menuItemId,
+        qty: input.qty,
+        price: input.price,
+      },
+    });
+
+    await pushOutbox({
+      entityType: "ORDER_ITEM",
+      entityId: item.id,
+      action: "CREATE",
+      payload: item,
+    });
+  }
 
   return item;
 }
