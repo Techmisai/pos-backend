@@ -63,6 +63,8 @@ app.use("/sync", (req, res, next) => {
   next();
 });
 
+// ───── BASIC API ─────
+
 app.post("/orders", async (req, res) => {
   const { orderType, tableNo } = req.body;
 
@@ -182,6 +184,147 @@ app.post("/bills/:billId/cancel", async (req, res) => {
     res.status(400).json({ error: e.message });
   }
 });
+
+// ───── MENU MANAGEMENT ─────
+
+app.post("/menu/items", async (req, res) => {
+  const { name, price, session, isEnabled = true } = req.body;
+
+  if (!name || price <= 0 || !session) {
+    return res.status(400).json({ error: "Invalid input" });
+  }
+
+  const item = await prisma.menuItem.create({
+    data: { name: name.trim(), price, session, isEnabled },
+  });
+
+  res.json(item);
+});
+
+app.patch("/menu/items/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, price, session } = req.body;
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: {
+      ...(name && { name: name.trim() }),
+      ...(price && { price }),
+      ...(session && { session }),
+    },
+  });
+
+  res.json(item);
+});
+
+app.patch("/menu/items/:id/enable", async (req, res) => {
+  const { id } = req.params;
+  const { isEnabled } = req.body;
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: { isEnabled },
+  });
+
+  res.json(item);
+});
+
+app.get("/menu/items", async (req, res) => {
+  const { session } = req.query as { session?: string };
+
+  const items = await prisma.menuItem.findMany({
+    where: {
+      ...(session && { session }),
+      isEnabled: true,
+    },
+    orderBy: { name: "asc" },
+  });
+
+  res.json(items);
+});
+
+// ───── SESSION MANAGEMENT ─────
+
+app.get("/sessions/current", async (_req, res) => {
+  const session = await prisma.session.findFirst({
+    where: { isActive: true },
+  });
+
+  res.json(session);
+});
+
+app.post("/sessions/switch", async (req, res) => {
+  const { name } = req.body; // MORNING / AFTERNOON / EVENING
+
+  if (!name) {
+    return res.status(400).json({ error: "Session name required" });
+  }
+
+  await prisma.session.updateMany({
+    data: { isActive: false },
+  });
+
+  const session = await prisma.session.upsert({
+    where: { name },
+    update: { isActive: true },
+    create: { name, isActive: true },
+  });
+
+  res.json(session);
+});
+
+// ───── REPORT MANAGEMENT ─────
+
+app.get("/reports/day-closes", async (_req, res) => {
+  const list = await prisma.dayClose.findMany({
+    orderBy: { date: "desc" },
+  });
+  res.json(list);
+});
+
+app.get("/reports/sales", async (req, res) => {
+  const { from, to } = req.query as { from?: string; to?: string };
+
+  const where =
+    from && to
+      ? {
+          createdAt: {
+            gte: new Date(from),
+            lte: new Date(to),
+          },
+        }
+      : {};
+
+  const payments = await prisma.payment.findMany({ where });
+
+  const summary = payments.reduce(
+    (a, p) => {
+      if (p.amount > 0) a.gross += p.amount;
+      if (p.amount < 0) a.refund += Math.abs(p.amount);
+
+      a.net += p.amount;
+
+      if (p.mode === "CASH") a.cash += p.amount;
+      if (p.mode === "UPI") a.upi += p.amount;
+      if (p.mode === "CARD") a.card += p.amount;
+
+      return a;
+    },
+    { gross: 0, refund: 0, net: 0, cash: 0, upi: 0, card: 0 }
+  );
+
+  res.json(summary);
+});
+
+app.get("/reports/audit", async (_req, res) => {
+  const logs = await prisma.auditLog.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 200,
+  });
+  res.json(logs);
+});
+
+///////////////////////////////////////////////////////////////
 
 app.listen(PORT, () => {
   console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);

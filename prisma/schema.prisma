@@ -16,7 +16,7 @@ model User {
 
 model Session {
   id        String   @id @default(uuid())
-  name      String   // MORNING / AFTERNOON / EVENING
+  name      String   @unique
   isActive  Boolean  @default(false)
   createdAt DateTime @default(now())
 }
