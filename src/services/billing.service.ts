@@ -8,8 +8,8 @@ export async function createBillFromOrder(orderId: string) {
 
   if (!order) throw new Error("Order not found");
 
-  if (order.status !== "CREATED") {
-    throw new Error("Order already billed or closed");
+  if (order.status === "CANCELLED" || order.status === "COMPLETED") {
+    throw new Error("Order is closed");
   }
 
   const existing = await prisma.bill.findFirst({
@@ -20,7 +20,7 @@ export async function createBillFromOrder(orderId: string) {
   });
 
   if (existing) {
-    throw new Error("Bill already exists for this order");
+    throw new Error("Active bill already exists for this order");
   }
 
   const items = await prisma.orderItem.findMany({
@@ -33,21 +33,12 @@ export async function createBillFromOrder(orderId: string) {
 
   const total = items.reduce((sum, i) => sum + i.qty * i.price, 0);
 
-  const bill = await prisma.$transaction(async (tx) => {
-    const b = await tx.bill.create({
-      data: {
-        orderId,
-        total,
-        status: "UNPAID",
-      },
-    });
-
-    await tx.order.update({
-      where: { id: orderId },
-      data: { status: "BILLED" },
-    });
-
-    return b;
+  const bill = await prisma.bill.create({
+    data: {
+      orderId,
+      total,
+      status: "UNPAID",
+    },
   });
 
   await pushOutbox({
@@ -92,6 +83,20 @@ export async function cancelBill(billId: string, reason: string) {
       reason,
     },
   });
+
+  const order = await prisma.order.findUnique({
+    where: { id: bill.orderId },
+  });
+
+  if (order?.orderType === "DINE_IN" && order.tableNo) {
+    await prisma.table.updateMany({
+      where: {
+        name: order.tableNo,
+        status: { not: "MAINTENANCE" },
+      },
+      data: { status: "OCCUPIED" },
+    });
+  }
 
   await pushOutbox({
     entityType: "BILL",

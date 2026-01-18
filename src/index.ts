@@ -65,7 +65,7 @@ app.use("/sync", (req, res, next) => {
   next();
 });
 
-// ───── BASIC API ─────
+// ───── ORDER MANAGEMENT ─────
 
 app.post("/orders", async (req, res) => {
   const { orderType, tableNo } = req.body;
@@ -168,6 +168,43 @@ app.get("/orders/:orderId/bill", async (req, res) => {
   res.json(bill);
 });
 
+app.post("/orders/:orderId/cancel", async (req, res) => {
+  const { orderId } = req.params;
+  const { reason } = req.body;
+
+  try {
+    const o = await cancelOrder(orderId, reason);
+    res.json(o);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get("/orders/today", async (_req, res) => {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+
+  const orders = await prisma.order.findMany({
+    where: {
+      createdAt: {
+        gte: start,
+        lt: end,
+      },
+    },
+    orderBy: { createdAt: "asc" },
+    include: {
+      items: true,
+    },
+  });
+
+  res.json(orders);
+});
+
+// ───── BILL MANAGEMENT ─────
+
 app.post("/bills/:billId/payments", async (req, res) => {
   const { billId } = req.params;
   const { amount, mode } = req.body;
@@ -175,15 +212,6 @@ app.post("/bills/:billId/payments", async (req, res) => {
   try {
     const payment = await addPayment(billId, amount, mode);
     res.json(payment);
-  } catch (e: any) {
-    res.status(400).json({ error: e.message });
-  }
-});
-
-app.post("/day-close", async (_req, res) => {
-  try {
-    const report = await closeDay(new Date());
-    res.json(report);
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
@@ -201,19 +229,6 @@ app.patch("/kds/items/:menuItemId", async (req, res) => {
 
   const item = await setItemAvailability(menuItemId, isEnabled);
   res.json(item);
-});
-
-
-app.post("/orders/:orderId/cancel", async (req, res) => {
-  const { orderId } = req.params;
-  const { reason } = req.body;
-
-  try {
-    const o = await cancelOrder(orderId, reason);
-    res.json(o);
-  } catch (e: any) {
-    res.status(400).json({ error: e.message });
-  }
 });
 
 app.post("/bills/:billId/cancel", async (req, res) => {
@@ -385,6 +400,15 @@ app.patch("/tables/:id/status", async (req, res) => {
 });
 
 // ───── REPORT MANAGEMENT ─────
+
+app.post("/day-close", async (_req, res) => {
+  try {
+    const report = await closeDay(new Date());
+    res.json(report);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
 
 app.get("/reports/day-closes", async (_req, res) => {
   const list = await prisma.dayClose.findMany({

@@ -3,10 +3,6 @@ import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
 
 export async function cancelOrder(orderId: string, reason: string) {
-  // if (!reason || reason.trim().length < 5) {
-  //   throw new Error("Cancellation reason required");
-  // }
-
   const order = await prisma.order.findUnique({
     where: { id: orderId },
     include: { bills: true },
@@ -14,8 +10,12 @@ export async function cancelOrder(orderId: string, reason: string) {
 
   if (!order) throw new Error("Order not found");
 
-  if (order.bills.length > 0) {
-    throw new Error("Order has billing. Cancel bill instead.");
+  const activeBill = order.bills.find(
+    b => b.status === "UNPAID" || b.status === "PAID"
+  );
+
+  if (activeBill) {
+    throw new Error("Order has active billing. Cancel bill first.");
   }
 
   const cancelled = await prisma.order.update({

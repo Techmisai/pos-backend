@@ -20,8 +20,7 @@ export async function addPayment(
   const paidSoFar = bill.payments.reduce((s, p) => s + p.amount, 0);
   const newTotalPaid = paidSoFar + amount;
 
-  const status =
-    newTotalPaid >= bill.total ? "PAID" : "PARTIAL";
+  const status = newTotalPaid >= bill.total ? "PAID" : "PARTIAL";
 
   const payment = await prisma.payment.create({
     data: { billId, amount, mode: mode.trim() },
@@ -31,6 +30,36 @@ export async function addPayment(
     where: { id: billId },
     data: { status },
   });
+
+  if (status === "PAID") {
+    const order = await prisma.order.findUnique({
+      where: { id: bill.orderId },
+    });
+
+    if (order && order.status !== "COMPLETED") {
+      await prisma.order.update({
+        where: { id: order.id },
+        data: { status: "COMPLETED" },
+      });
+
+      await pushOutbox({
+        entityType: "ORDER",
+        entityId: order.id,
+        action: "COMPLETE",
+        payload: { status: "COMPLETED" },
+      });
+    }
+
+    if (order?.orderType === "DINE_IN" && order.tableNo) {
+      await prisma.table.updateMany({
+        where: {
+          name: order.tableNo,
+          status: { not: "MAINTENANCE" },
+        },
+        data: { status: "FREE" },
+      });
+    }
+  }
 
   await pushOutbox({
     entityType: "PAYMENT",
