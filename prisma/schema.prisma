@@ -115,6 +115,6 @@ model Table {
   name      String   @unique   // T1, T2, A1
   capacity  Int?
   isActive  Boolean  @default(true)
-  status    String   @default("FREE") // FREE | OCCUPIED | CLEANING | MAINTENANCE
+  status    String   @default("FREE") // FREE | OCCUPIED | BILLING | MAINTENANCE
   createdAt DateTime @default(now())
 }

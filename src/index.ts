@@ -6,7 +6,7 @@ import swaggerUi from "swagger-ui-express";
 import { swaggerSpec } from "./swagger";
 import { runSyncOnce } from "./sync/worker";
 import { createOrder } from "./services/order.service";
-import { addItemToOrder } from "./services/orderItem.service";
+import { addItemToOrder, updateOrderItemQty } from "./services/orderItem.service";
 import { updateOrderStatus } from "./services/orderStatus.service";
 import { overrideCompleteOrder } from "./services/orderOverride.service";
 import { createBillFromOrder } from "./services/billing.service";
@@ -102,6 +102,26 @@ app.post("/orders/:orderId/items", async (req, res) => {
   });
 
   res.json(item);
+});
+
+app.patch("/orders/items/:orderItemId/qty", async (req, res) => {
+  const { orderItemId } = req.params;
+  const { delta } = req.body;
+
+  if (![1, -1].includes(delta)) {
+    return res.status(400).json({ error: "Invalid delta" });
+  }
+
+  try {
+    const result = await updateOrderItemQty({
+      orderItemId,
+      delta,
+    });
+    res.json(result);
+  }
+  catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 app.patch("/orders/:orderId/status", async (req, res) => {
@@ -200,7 +220,22 @@ app.get("/orders/today", async (_req, res) => {
     },
   });
 
-  res.json(orders);
+  const counters: Record<string, number> = {
+    DINE_IN: 0,
+    PARCEL: 0,
+    DELIVERY: 0,
+  };
+
+  const withSequence = orders.map((order) => {
+    counters[order.orderType] += 1;
+
+    return {
+      ...order,
+      sequence: counters[order.orderType],
+    };
+  });
+
+  res.json(withSequence);
 });
 
 // ───── BILL MANAGEMENT ─────
@@ -387,7 +422,7 @@ app.patch("/tables/:id/status", async (req, res) => {
   const { id } = req.params;
   const { status } = req.body;
 
-  if (!["FREE", "OCCUPIED", "CLEANING", "MAINTENANCE"].includes(status)) {
+  if (!["FREE", "OCCUPIED", "BILLING", "MAINTENANCE"].includes(status)) {
     return res.status(400).json({ error: "Invalid status" });
   }
 

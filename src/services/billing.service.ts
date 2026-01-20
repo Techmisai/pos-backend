@@ -33,12 +33,30 @@ export async function createBillFromOrder(orderId: string) {
 
   const total = items.reduce((sum, i) => sum + i.qty * i.price, 0);
 
-  const bill = await prisma.bill.create({
-    data: {
-      orderId,
-      total,
-      status: "UNPAID",
-    },
+  const bill = await prisma.$transaction(async (tx) => {
+    const b = await tx.bill.create({
+      data: {
+        orderId,
+        total,
+        status: "UNPAID",
+      },
+    });
+
+    await tx.order.update({
+      where: { id: orderId },
+      data: { status: "BILLING" },
+    });
+
+    if (order.orderType === "DINE_IN" && order.tableNo) {
+      await tx.table.updateMany({
+        where: {
+          name: order.tableNo,
+          status: { not: "MAINTENANCE" },
+        },
+        data: { status: "BILLING" },
+      });
+    }
+    return b;
   });
 
   await pushOutbox({
@@ -86,6 +104,11 @@ export async function cancelBill(billId: string, reason: string) {
 
   const order = await prisma.order.findUnique({
     where: { id: bill.orderId },
+  });
+
+  await prisma.order.update({
+    where: { id: bill.orderId },
+    data: { status: "CREATED" },
   });
 
   if (order?.orderType === "DINE_IN" && order.tableNo) {
