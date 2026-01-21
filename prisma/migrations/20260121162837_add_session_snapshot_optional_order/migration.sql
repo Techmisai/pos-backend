@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "Order" ADD COLUMN     "session" TEXT NOT NULL DEFAULT 'UNKNOWN';

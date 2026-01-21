@@ -16,6 +16,7 @@ import { printReceipt } from "./services/print.service";
 import { setItemAvailability } from "./services/kds.service";
 import { cancelOrder } from "./services/cancel.service";
 import { cancelBill } from "./services/billing.service";
+import { autoCancelStaleOrders } from "./jobs/autoCleanup.job";
 
 const app = express();
 const PORT = 3000;
@@ -201,41 +202,71 @@ app.post("/orders/:orderId/cancel", async (req, res) => {
 });
 
 app.get("/orders/today", async (_req, res) => {
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
+  const now = new Date();
 
-  const end = new Date(start);
-  end.setDate(end.getDate() + 1);
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const yesterdayStart = new Date(todayStart);
+  yesterdayStart.setDate(yesterdayStart.getDate() - 1);
 
   const orders = await prisma.order.findMany({
     where: {
       createdAt: {
-        gte: start,
-        lt: end,
+        gte: yesterdayStart,
+        lt: now,
       },
     },
-    orderBy: { createdAt: "asc" },
     include: {
       items: true,
     },
   });
 
-  const counters: Record<string, number> = {
+  const isToday = (d: Date) => d >= todayStart;
+
+  const todayOrders = orders
+    .filter(o => isToday(o.createdAt))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+
+  const yesterdayOrders = orders
+    .filter(
+      o =>
+        !isToday(o.createdAt) &&
+        !["COMPLETED", "CANCELLED"].includes(o.status)
+    )
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+
+  const sorted = [...todayOrders, ...yesterdayOrders];
+
+  const todayCounters: Record<string, number> = {
     DINE_IN: 0,
     PARCEL: 0,
     DELIVERY: 0,
   };
 
-  const withSequence = orders.map((order) => {
-    counters[order.orderType] += 1;
+  const yesterdayCounters: Record<string, number> = {
+    DINE_IN: 0,
+    PARCEL: 0,
+    DELIVERY: 0,
+  };
 
-    return {
-      ...order,
-      sequence: counters[order.orderType],
-    };
+  const result = sorted.map(order => {
+    if (isToday(order.createdAt)) {
+      todayCounters[order.orderType]++;
+      return {
+        ...order,
+        sequence: todayCounters[order.orderType],
+      };
+    } else {
+      yesterdayCounters[order.orderType]++;
+      return {
+        ...order,
+        sequence: `H${yesterdayCounters[order.orderType]}`,
+      };
+    }
   });
 
-  res.json(withSequence);
+  res.json(result);
 });
 
 // ───── BILL MANAGEMENT ─────
@@ -322,45 +353,201 @@ app.patch("/menu/items/:id/enable", async (req, res) => {
   res.json(item);
 });
 
-app.get("/menu/items", async (req, res) => {
-  const { session } = req.query as { session?: string };
+app.get("/menu/items", async (_req, res) => {
+  const activeSession = await prisma.session.findFirst({
+    where: { isActive: true },
+  });
+
+  const where: any = {
+    isEnabled: true,
+    isActive: true,
+  };
+
+  if (activeSession) {
+    where.session = activeSession.name;
+  }
 
   const items = await prisma.menuItem.findMany({
-    where: {
-      ...(session && { session }),
-      isEnabled: true,
-    },
+    where,
     orderBy: { name: "asc" },
   });
 
   res.json(items);
 });
 
+app.get("/menu/items/all", async (_req, res) => {
+  const items = await prisma.menuItem.findMany({
+    orderBy: { name: "asc" },
+  });
+
+  res.json(items);
+});
+
+app.delete("/menu/items/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: {
+      isActive: false,
+      isEnabled: false,
+    },
+  });
+
+  res.json({
+    message: "Menu item disabled (soft deleted)",
+    item,
+  });
+});
+
 // ───── SESSION MANAGEMENT ─────
 
 app.get("/sessions/current", async (_req, res) => {
   const session = await prisma.session.findFirst({
-    where: { isActive: true },
+    where: { isActive: true, isDeleted: false },
   });
 
   res.json(session);
 });
 
-app.post("/sessions/switch", async (req, res) => {
-  const { name } = req.body; // MORNING / AFTERNOON / EVENING
+app.get("/sessions/all", async (_req, res) => {
+  const sessions = await prisma.session.findMany({
+    orderBy: { createdAt: "asc" },
+  });
 
-  if (!name) {
-    return res.status(400).json({ error: "Session name required" });
+  res.json(sessions);
+});
+
+app.get("/sessions", async (_req, res) => {
+  const sessions = await prisma.session.findMany({
+    where: { isDeleted: false },
+    orderBy: { createdAt: "asc" },
+  });
+
+  res.json(sessions);
+});
+
+app.post("/sessions", async (req, res) => {
+  const { name } = req.body;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Session name required",
+    });
+  }
+
+  try {
+    const session = await prisma.session.create({
+      data: { name: name.trim() },
+    });
+
+    res.json(session);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Session already exists",
+      });
+    }
+
+    console.error("Create session failed", err);
+    res.status(500).json({
+      error: "Failed to create session",
+    });
+  }
+});
+
+app.delete("/sessions/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const session = await prisma.session.findUnique({
+    where: { id },
+  });
+
+  if (!session || session.isDeleted) {
+    return res.status(404).json({
+      error: "Session not found",
+    });
+  }
+
+  if (session.isActive) {
+    return res.status(400).json({
+      error: "Cannot delete active session",
+    });
+  }
+
+  const deleted = await prisma.session.update({
+    where: { id },
+    data: { isDeleted: true },
+  });
+
+  res.json({
+    message: "Session deleted (soft)",
+    session: deleted,
+  });
+});
+
+app.patch("/sessions/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name } = req.body;
+  const existing = await prisma.session.findUnique({ where: { id } });
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Session name required",
+    });
+  }
+
+  if (existing?.isActive) {
+    return res.status(400).json({
+      error: "Cannot rename active session",
+    });
+  }
+
+  try {
+    const session = await prisma.session.update({
+      where: { id },
+      data: { name: name.trim() },
+    });
+
+    res.json(session);
+  } catch (err) {
+    res.status(404).json({
+      error: "Session not found",
+    });
+  }
+});
+
+app.post("/sessions/switch", async (req, res) => {
+  const { name } = req.body;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Session name required",
+    });
+  }
+
+  const existing = await prisma.session.findUnique({
+    where: { name: name.trim() },
+  });
+
+  if (existing?.isDeleted) {
+    return res.status(400).json({
+      error: "Cannot activate deleted session",
+    });
   }
 
   await prisma.session.updateMany({
+    where: { isActive: true },
     data: { isActive: false },
   });
 
   const session = await prisma.session.upsert({
-    where: { name },
+    where: { name: name.trim() },
     update: { isActive: true },
-    create: { name, isActive: true },
+    create: {
+      name: name.trim(),
+      isActive: true,
+    },
   });
 
   res.json(session);
@@ -371,15 +558,65 @@ app.post("/sessions/switch", async (req, res) => {
 app.post("/tables", async (req, res) => {
   const { name, capacity } = req.body;
 
-  if (!name) {
-    return res.status(400).json({ error: "Table name required" });
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Table name required",
+    });
   }
 
-  const table = await prisma.table.create({
-    data: { name: name.trim(), capacity },
+  try {
+    const table = await prisma.table.create({
+      data: {
+        name: name.trim(),
+        capacity,
+      },
+    });
+
+    return res.json(table);
+  }
+  catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Table name already exists",
+      });
+    }
+
+    console.error("Create table failed", err);
+    return res.status(500).json({
+      error: "Failed to create table",
+    });
+  }
+});
+
+app.delete("/tables/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const existing = await prisma.table.findUnique({
+    where: { id },
   });
 
-  res.json(table);
+  if (!existing) {
+    return res.status(404).json({ error: "Table not found" });
+  }
+
+  if (existing.status !== "FREE") {
+    return res.status(400).json({
+      error: "Only FREE tables can be deleted",
+    });
+  }
+
+  const table = await prisma.table.update({
+    where: { id },
+    data: {
+      isActive: false,
+      status: "MAINTENANCE",
+    },
+  });
+
+  res.json({
+    message: "Table deactivated (soft delete)",
+    table,
+  });
 });
 
 app.patch("/tables/:id", async (req, res) => {
@@ -412,7 +649,29 @@ app.patch("/tables/:id/enable", async (req, res) => {
 app.get("/tables", async (_req, res) => {
   const tables = await prisma.table.findMany({
     where: { isActive: true },
-    orderBy: { name: "asc" },
+  });
+
+  tables.sort((a, b) => {
+    const na = parseInt(a.name.replace(/\D/g, ""), 10);
+    const nb = parseInt(b.name.replace(/\D/g, ""), 10);
+    return na - nb;
+  });
+
+  res.json(tables);
+});
+
+app.get("/tables/all", async (_req, res) => {
+  const tables = await prisma.table.findMany();
+
+  tables.sort((a, b) => {
+    const aNum = parseInt(a.name.replace(/\D/g, ""), 10);
+    const bNum = parseInt(b.name.replace(/\D/g, ""), 10);
+
+    if (isNaN(aNum) || isNaN(bNum)) {
+      return a.name.localeCompare(b.name);
+    }
+
+    return aNum - bNum;
   });
 
   res.json(tables);
@@ -422,16 +681,59 @@ app.patch("/tables/:id/status", async (req, res) => {
   const { id } = req.params;
   const { status } = req.body;
 
-  if (!["FREE", "OCCUPIED", "BILLING", "MAINTENANCE"].includes(status)) {
-    return res.status(400).json({ error: "Invalid status" });
+  const allowedStatuses = [
+    "FREE",
+    "OCCUPIED",
+    "BILLING",
+    "MAINTENANCE",
+  ];
+
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).json({
+      error: "Invalid status",
+    });
   }
 
-  const table = await prisma.table.update({
+  const table = await prisma.table.findUnique({
+    where: { id },
+  });
+
+  if (!table) {
+    return res.status(404).json({
+      error: "Table not found",
+    });
+  }
+
+  if (!table.isActive) {
+    return res.status(400).json({
+      error: "Inactive table cannot change status",
+    });
+  }
+
+  if (
+    status === "MAINTENANCE" &&
+    table.status !== "FREE"
+  ) {
+    return res.status(400).json({
+      error: "Only FREE tables can be put into maintenance",
+    });
+  }
+
+  if (
+    status === "FREE" &&
+    table.status === "BILLING"
+  ) {
+    return res.status(400).json({
+      error: "Complete billing before freeing table",
+    });
+  }
+
+  const updatedTable = await prisma.table.update({
     where: { id },
     data: { status },
   });
 
-  res.json(table);
+  res.json(updatedTable);
 });
 
 // ───── REPORT MANAGEMENT ─────
@@ -503,3 +805,7 @@ app.listen(PORT, () => {
 setInterval(() => {
   runSyncOnce().catch(console.error);
 }, 15000);
+
+setInterval(() => {
+  autoCancelStaleOrders().catch(console.error);
+}, 30 * 60 * 1000);

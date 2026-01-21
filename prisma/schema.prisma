@@ -17,6 +17,7 @@ model User {
 model Session {
   id        String   @id @default(uuid())
   name      String   @unique
+  isDeleted  Boolean  @default(false)
   isActive  Boolean  @default(false)
   createdAt DateTime @default(now())
 }
@@ -26,6 +27,7 @@ model MenuItem {
   name       String
   price      Int
   isEnabled  Boolean     @default(true)
+  isActive   Boolean     @default(true)
   session    String     // session name
   createdAt  DateTime   @default(now())
 
@@ -37,6 +39,7 @@ model Order {
   orderType String     // DINE_IN / PARCEL / DELIVERY
   status    String     // CREATED / PREPARING / READY / COMPLETED / CANCELLED
   tableNo   String?    // optional
+  session   String   @default("UNKNOWN")
   createdAt DateTime   @default(now())
 
   items     OrderItem[]

@@ -8,6 +8,12 @@ type CreateOrderInput = {
 };
 
 export async function createOrder(input: CreateOrderInput) {
+  const activeSession = await prisma.session.findFirst({
+    where: { isActive: true },
+  });
+
+  const sessionSnapshot = activeSession?.name ?? "UNKNOWN";
+
   if (input.orderType === "DINE_IN" && input.tableNo) {
     const existing = await prisma.order.findFirst({
       where: {
@@ -26,6 +32,7 @@ export async function createOrder(input: CreateOrderInput) {
       orderType: input.orderType,
       status: ORDER_STATUS.CREATED,
       tableNo: input.tableNo?.trim(),
+      session: sessionSnapshot,
     },
   });
 
