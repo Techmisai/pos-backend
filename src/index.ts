@@ -91,8 +91,12 @@ app.post("/orders/:orderId/items", async (req, res) => {
     where: { id: menuItemId },
   });
 
-  if (!menuItem || !menuItem.isEnabled) {
-    return res.status(400).json({ error: "Invalid menu item" });
+  if (!menuItem) {
+    return res.status(400).json({ error: "Menu item not found" });
+  }
+
+  if (!menuItem.isEnabled) {
+    return res.status(400).json({ error: "Menu item is disabled" });
   }
 
   const item = await addItemToOrder({
@@ -114,13 +118,28 @@ app.patch("/orders/items/:orderItemId/qty", async (req, res) => {
   }
 
   try {
+    const orderItem = await prisma.orderItem.findUnique({
+      where: { id: orderItemId },
+      include: {
+        menuItem: true,
+      },
+    });
+
+    if (!orderItem) {
+      return res.status(404).json({ error: "Order item not found" });
+    }
+
+    if (!orderItem.menuItem.isEnabled) {
+      return res.status(400).json({ error: "Menu item is disabled" });
+    }
+
     const result = await updateOrderItemQty({
       orderItemId,
       delta,
     });
+
     res.json(result);
-  }
-  catch (e: any) {
+  } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
 });
@@ -734,6 +753,245 @@ app.patch("/tables/:id/status", async (req, res) => {
   });
 
   res.json(updatedTable);
+});
+
+// ───── KITCHEN MANAGEMENT ─────
+
+app.post("/kitchen/send/:orderId", async (req, res) => {
+  const { orderId } = req.params;
+
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { items: true },
+  });
+
+  if (!order) {
+    return res.status(404).json({ error: "Order not found" });
+  }
+
+  const lastTicket = await prisma.kitchenTicket.findFirst({
+    where: { orderId },
+    orderBy: { seq: "desc" },
+  });
+
+  const kitchen = await prisma.kitchenTicket.create({
+    data: {
+      orderId,
+      seq: (lastTicket?.seq ?? 0) + 1,
+      status: "OPEN",
+      isCapNotified: false,
+    },
+  });
+
+  const previousKitchenItems = await prisma.kitchenItem.findMany({
+    where: {
+      kitchen: { orderId },
+    },
+    select: {
+      orderItemId: true,
+      qty: true,
+    },
+  });
+
+  const sentQtyMap = new Map<string, number>();
+
+  for (const item of previousKitchenItems) {
+    sentQtyMap.set(
+      item.orderItemId,
+      (sentQtyMap.get(item.orderItemId) ?? 0) + item.qty
+    );
+  }
+
+  const deltaItems = [];
+
+  for (const orderItem of order.items) {
+    const alreadySentQty = sentQtyMap.get(orderItem.id) ?? 0;
+    const deltaQty = orderItem.qty - alreadySentQty;
+
+    if (deltaQty > 0) {
+      deltaItems.push({
+        kitchenId: kitchen.id,
+        orderItemId: orderItem.id,
+        qty: deltaQty,
+        status: "PENDING",
+      });
+    }
+  }
+
+  if (deltaItems.length > 0) {
+    await prisma.kitchenItem.createMany({
+      data: deltaItems,
+    });
+  }
+
+  res.json({
+    kitchenId: kitchen.id,
+    ticketSeq: kitchen.seq,
+    addedItems: deltaItems.length,
+  });
+});
+
+app.get("/kitchen/orders", async (_req, res) => {
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: { status: { not: "COMPLETED" } },
+    include: {
+      order: true,
+      items: {
+        include: {
+          orderItem: {
+            include: { menuItem: true },
+          },
+        },
+      },
+    },
+    orderBy: { createdAt: "asc" },
+  });
+
+  res.json(tickets);
+});
+
+app.patch("/kitchen/items/:id/status", async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  const allowed = ["PENDING", "PREPARING", "DONE", "CANCELLED"];
+
+  if (!allowed.includes(status)) {
+    return res.status(400).json({ error: "Invalid status" });
+  }
+
+  const item = await prisma.kitchenItem.update({
+    where: { id },
+    data: { status },
+  });
+
+  res.json(item);
+});
+
+app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
+  const { ticketId } = req.params;
+
+  const ticket = await prisma.kitchenTicket.findUnique({
+    where: { id: ticketId },
+    include: { items: true },
+  });
+
+  if (!ticket) {
+    return res.status(404).json({ error: "Ticket not found" });
+  }
+
+  const hasPendingItems = ticket.items.some(
+    i => i.status !== "DONE" && i.status !== "CANCELLED"
+  );
+
+  if (hasPendingItems) {
+    return res.status(400).json({
+      error: "Items still pending in this ticket",
+    });
+  }
+
+  await prisma.kitchenTicket.update({
+    where: { id: ticket.id },
+    data: { status: "COMPLETED" },
+  });
+
+  const openTickets = await prisma.kitchenTicket.count({
+    where: {
+      orderId: ticket.orderId,
+      status: { not: "COMPLETED" },
+    },
+  });
+
+  const orderStatus = openTickets === 0 ? "READY" : "CREATED";
+
+  res.json({
+    ticketId: ticket.id,
+    orderId: ticket.orderId,
+    orderStatus,
+  });
+});
+
+app.get("/kitchen/order/:orderId/summary", async (req, res) => {
+  const { orderId } = req.params;
+
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: {
+      orderId,
+      status: { not: "CANCELLED" },
+    },
+    include: { items: true },
+    orderBy: { seq: "asc" },
+  });
+
+  if (tickets.length === 0) {
+    return res.json({
+      orderId,
+      hasTicket: false,
+      totalItems: 0,
+      doneItems: 0,
+      pendingItems: 0,
+      isReady: false,
+      isCapNotified: false,
+    });
+  }
+
+  const latestTicket = tickets[tickets.length - 1];
+
+  const allItems = tickets.flatMap(t => t.items);
+
+  const pendingItems = allItems.filter(
+    i => i.status === "PENDING" || i.status === "PREPARING"
+  ).length;
+
+  const doneItems = allItems.filter(
+    i => i.status === "DONE"
+  ).length;
+
+  const hasPending = pendingItems > 0;
+
+  res.json({
+    orderId,
+    hasTicket: true,
+    totalItems: allItems.length,
+    doneItems,
+    pendingItems,
+    isReady: !hasPending,
+    isCapNotified: latestTicket.isCapNotified,
+  });
+});
+
+app.post("/kitchen/order/:orderId/notify-captain", async (req, res) => {
+  const { orderId } = req.params;
+
+  const ticket = await prisma.kitchenTicket.findFirst({
+    where: { orderId },
+    orderBy: { seq: "desc" },
+  });
+
+  if (!ticket) {
+    return res.status(404).json({
+      error: "No kitchen ticket found for order",
+    });
+  }
+
+  if (ticket.isCapNotified) {
+    return res.json({
+      orderId,
+      ticketId: ticket.id,
+      alreadyNotified: true,
+    });
+  }
+
+  await prisma.kitchenTicket.update({
+    where: { id: ticket.id },
+    data: { isCapNotified: true },
+  });
+
+  res.json({
+    orderId,
+    ticketId: ticket.id,
+    notified: true,
+  });
 });
 
 // ───── REPORT MANAGEMENT ─────
