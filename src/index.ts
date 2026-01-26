@@ -16,7 +16,13 @@ import { printReceipt } from "./services/print.service";
 import { setItemAvailability } from "./services/kds.service";
 import { cancelOrder } from "./services/cancel.service";
 import { cancelBill } from "./services/billing.service";
-import { autoCancelStaleOrders } from "./jobs/autoCleanup.job";
+import { autoCancelStaleKitchenTickets, autoCancelStaleOrders } from "./jobs/autoCleanup.job";
+import { getMonthRange } from "./utils/reportDate";
+import { getAllSettings, getSetting, isKitchenEnabled, updateSetting } from "./services/settings.service";
+import { posLockGuard } from "./middlewares/posLock.middleware";
+import { SettingKey, SETTINGS_DEFAULTS } from "./services/settings.default";
+import { generateBillingReceipt } from "./services/receipts/billing.receipt";
+import { generateOrderReceipt } from "./services/receipts/order.receipt";
 
 const app = express();
 const PORT = 3000;
@@ -24,6 +30,7 @@ const API_KEY = process.env.SYNC_API_KEY;
 
 app.use(cors());
 app.use(express.json());
+app.use(posLockGuard);
 app.use("/swagger", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 app.get("/health", async (_req, res) => {
@@ -168,17 +175,6 @@ app.post("/orders/:orderId/override-complete", async (req, res) => {
   }
 });
 
-app.post("/orders/:orderId/bill", async (req, res) => {
-  const { orderId } = req.params;
-
-  try {
-    const bill = await createBillFromOrder(orderId);
-    res.json(bill);
-  } catch (e: any) {
-    res.status(400).json({ error: e.message });
-  }
-});
-
 app.get("/orders/by-table/:tableNo", async (req, res) => {
   const { tableNo } = req.params;
 
@@ -288,7 +284,22 @@ app.get("/orders/today", async (_req, res) => {
   res.json(result);
 });
 
+app.get("/order/:orderId/receipt", async (req, res) => {
+  await generateOrderReceipt(req.params.orderId, res);
+});
+
 // ───── BILL MANAGEMENT ─────
+
+app.post("/orders/:orderId/bill", async (req, res) => {
+  const { orderId } = req.params;
+
+  try {
+    const bill = await createBillFromOrder(orderId);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
 
 app.post("/bills/:billId/payments", async (req, res) => {
   const { billId } = req.params;
@@ -308,14 +319,6 @@ app.post("/bills/:billId/print", async (req, res) => {
   printReceipt({ billId }).catch(console.error);
 });
 
-app.patch("/kds/items/:menuItemId", async (req, res) => {
-  const { menuItemId } = req.params;
-  const { isEnabled } = req.body;
-
-  const item = await setItemAvailability(menuItemId, isEnabled);
-  res.json(item);
-});
-
 app.post("/bills/:billId/cancel", async (req, res) => {
   const { billId } = req.params;
   const { reason } = req.body;
@@ -326,6 +329,10 @@ app.post("/bills/:billId/cancel", async (req, res) => {
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
+});
+
+app.get("/billing/:billId/receipt", async (req, res) => {
+  await generateBillingReceipt(req.params.billId, res);
 });
 
 // ───── MENU MANAGEMENT ─────
@@ -757,7 +764,96 @@ app.patch("/tables/:id/status", async (req, res) => {
 
 // ───── KITCHEN MANAGEMENT ─────
 
+// app.post("/kitchen/send/:orderId", async (req, res) => {
+  
+//   if (!(await isKitchenEnabled())) {
+//     return res.json({
+//       skipped: true,
+//       reason: "Kitchen disabled",
+//     });
+//   }
+
+//   const { orderId } = req.params;
+
+//   const order = await prisma.order.findUnique({
+//     where: { id: orderId },
+//     include: { items: true },
+//   });
+
+//   if (!order) {
+//     return res.status(404).json({ error: "Order not found" });
+//   }
+
+//   const lastTicket = await prisma.kitchenTicket.findFirst({
+//     where: { orderId },
+//     orderBy: { seq: "desc" },
+//   });
+
+//   const kitchen = await prisma.kitchenTicket.create({
+//     data: {
+//       orderId,
+//       seq: (lastTicket?.seq ?? 0) + 1,
+//       status: "OPEN",
+//       isCapNotified: false,
+//     },
+//   });
+
+//   const previousKitchenItems = await prisma.kitchenItem.findMany({
+//     where: {
+//       kitchen: { orderId },
+//     },
+//     select: {
+//       orderItemId: true,
+//       qty: true,
+//     },
+//   });
+
+//   const sentQtyMap = new Map<string, number>();
+
+//   for (const item of previousKitchenItems) {
+//     sentQtyMap.set(
+//       item.orderItemId,
+//       (sentQtyMap.get(item.orderItemId) ?? 0) + item.qty
+//     );
+//   }
+
+//   const deltaItems = [];
+
+//   for (const orderItem of order.items) {
+//     const alreadySentQty = sentQtyMap.get(orderItem.id) ?? 0;
+//     const deltaQty = orderItem.qty - alreadySentQty;
+
+//     if (deltaQty > 0) {
+//       deltaItems.push({
+//         kitchenId: kitchen.id,
+//         orderItemId: orderItem.id,
+//         qty: deltaQty,
+//         status: "PENDING",
+//       });
+//     }
+//   }
+
+//   if (deltaItems.length > 0) {
+//     await prisma.kitchenItem.createMany({
+//       data: deltaItems,
+//     });
+//   }
+
+//   res.json({
+//     kitchenId: kitchen.id,
+//     ticketSeq: kitchen.seq,
+//     addedItems: deltaItems.length,
+//   });
+// });
+
 app.post("/kitchen/send/:orderId", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.json({
+      skipped: true,
+      reason: "Kitchen disabled",
+    });
+  }
+
   const { orderId } = req.params;
 
   const order = await prisma.order.findUnique({
@@ -768,20 +864,6 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
   if (!order) {
     return res.status(404).json({ error: "Order not found" });
   }
-
-  const lastTicket = await prisma.kitchenTicket.findFirst({
-    where: { orderId },
-    orderBy: { seq: "desc" },
-  });
-
-  const kitchen = await prisma.kitchenTicket.create({
-    data: {
-      orderId,
-      seq: (lastTicket?.seq ?? 0) + 1,
-      status: "OPEN",
-      isCapNotified: false,
-    },
-  });
 
   const previousKitchenItems = await prisma.kitchenItem.findMany({
     where: {
@@ -802,7 +884,10 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
     );
   }
 
-  const deltaItems = [];
+  const deltaItems: {
+    orderItemId: string;
+    qty: number;
+  }[] = [];
 
   for (const orderItem of order.items) {
     const alreadySentQty = sentQtyMap.get(orderItem.id) ?? 0;
@@ -810,19 +895,41 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
 
     if (deltaQty > 0) {
       deltaItems.push({
-        kitchenId: kitchen.id,
         orderItemId: orderItem.id,
         qty: deltaQty,
-        status: "PENDING",
       });
     }
   }
 
-  if (deltaItems.length > 0) {
-    await prisma.kitchenItem.createMany({
-      data: deltaItems,
+  if (deltaItems.length === 0) {
+    return res.json({
+      skipped: true,
+      reason: "No new items to send to kitchen",
     });
   }
+
+  const lastTicket = await prisma.kitchenTicket.findFirst({
+    where: { orderId },
+    orderBy: { seq: "desc" },
+  });
+
+  const kitchen = await prisma.kitchenTicket.create({
+    data: {
+      orderId,
+      seq: (lastTicket?.seq ?? 0) + 1,
+      status: "OPEN",
+      isCapNotified: false,
+    },
+  });
+
+  await prisma.kitchenItem.createMany({
+    data: deltaItems.map((item) => ({
+      kitchenId: kitchen.id,
+      orderItemId: item.orderItemId,
+      qty: item.qty,
+      status: "PENDING",
+    })),
+  });
 
   res.json({
     kitchenId: kitchen.id,
@@ -832,6 +939,11 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
 });
 
 app.get("/kitchen/orders", async (_req, res) => {
+
+  if (!(await isKitchenEnabled())) {
+    return res.json([]);
+  }
+
   const tickets = await prisma.kitchenTicket.findMany({
     where: { status: { not: "COMPLETED" } },
     include: {
@@ -851,6 +963,13 @@ app.get("/kitchen/orders", async (_req, res) => {
 });
 
 app.patch("/kitchen/items/:id/status", async (req, res) => {
+
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
   const { id } = req.params;
   const { status } = req.body;
 
@@ -869,6 +988,13 @@ app.patch("/kitchen/items/:id/status", async (req, res) => {
 });
 
 app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
+
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
   const { ticketId } = req.params;
 
   const ticket = await prisma.kitchenTicket.findUnique({
@@ -911,7 +1037,35 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
   });
 });
 
+app.patch("/kds/items/:menuItemId", async (req, res) => {
+
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const { menuItemId } = req.params;
+  const { isEnabled } = req.body;
+
+  const item = await setItemAvailability(menuItemId, isEnabled);
+  res.json(item);
+});
+
 app.get("/kitchen/order/:orderId/summary", async (req, res) => {
+
+  if (!(await isKitchenEnabled())) {
+    return res.json({
+      orderId: req.params.orderId,
+      hasTicket: false,
+      totalItems: 0,
+      doneItems: 0,
+      pendingItems: 0,
+      isReady: true,
+      isCapNotified: false,
+    });
+  }
+
   const { orderId } = req.params;
 
   const tickets = await prisma.kitchenTicket.findMany({
@@ -961,6 +1115,13 @@ app.get("/kitchen/order/:orderId/summary", async (req, res) => {
 });
 
 app.post("/kitchen/order/:orderId/notify-captain", async (req, res) => {
+
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
   const { orderId } = req.params;
 
   const ticket = await prisma.kitchenTicket.findFirst({
@@ -994,7 +1155,51 @@ app.post("/kitchen/order/:orderId/notify-captain", async (req, res) => {
   });
 });
 
-// ───── REPORT MANAGEMENT ─────
+app.post("/kitchen/complete-all", async (_req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: {
+      status: "OPEN",
+    },
+    include: {
+      items: true,
+    },
+  });
+
+  for (const ticket of tickets) {
+    await prisma.kitchenItem.updateMany({
+      where: {
+        kitchenId: ticket.id,
+        status: { notIn: ["DONE", "CANCELLED"] },
+      },
+      data: { status: "DONE" },
+    });
+
+    await prisma.kitchenTicket.update({
+      where: { id: ticket.id },
+      data: { status: "COMPLETED" },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: "FORCE_COMPLETE_KITCHEN_TICKET",
+        entityId: ticket.id,
+        reason: "Manual bulk completion",
+      },
+    });
+  }
+
+  res.json({
+    completedTickets: tickets.length,
+  });
+});
+
+// ───── DASHBOARD MANAGEMENT ─────
 
 app.post("/day-close", async (_req, res) => {
   try {
@@ -1003,6 +1208,54 @@ app.post("/day-close", async (_req, res) => {
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
+});
+
+app.get("/dashboard/summary", async (_req, res) => {
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const bills = await prisma.bill.findMany({
+    where: {
+      createdAt: { gte: todayStart },
+      status: "PAID",
+    },
+  });
+
+  const salesSummary = bills.reduce(
+    (a, b) => {
+      a.gross += b.total;
+      a.net += b.total;
+      return a;
+    },
+    { gross: 0, refund: 0, net: 0, cash: 0, upi: 0, card: 0 }
+  );
+
+  const payments = await prisma.payment.findMany({
+    where: { createdAt: { gte: todayStart } },
+  });
+
+  payments.forEach(p => {
+    if (p.amount < 0) salesSummary.refund += Math.abs(p.amount);
+    if (p.mode === "CASH") salesSummary.cash += p.amount;
+    if (p.mode === "UPI") salesSummary.upi += p.amount;
+    if (p.mode === "CARD") salesSummary.card += p.amount;
+  });
+
+  const lastDayClose = await prisma.dayClose.findFirst({
+    orderBy: { date: "desc" },
+  });
+
+  const audits = await prisma.auditLog.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 30,
+  });
+
+  res.json({
+    date: todayStart,
+    sales: salesSummary,
+    lastDayClose,
+    audits,
+  });
 });
 
 app.get("/reports/day-closes", async (_req, res) => {
@@ -1015,29 +1268,21 @@ app.get("/reports/day-closes", async (_req, res) => {
 app.get("/reports/sales", async (req, res) => {
   const { from, to } = req.query as { from?: string; to?: string };
 
-  const where =
-    from && to
-      ? {
-          createdAt: {
-            gte: new Date(from),
-            lte: new Date(to),
-          },
-        }
-      : {};
+  const where: any = { status: "PAID" };
 
-  const payments = await prisma.payment.findMany({ where });
+  if (from && to) {
+    where.createdAt = {
+      gte: new Date(from),
+      lte: new Date(to),
+    };
+  }
 
-  const summary = payments.reduce(
-    (a, p) => {
-      if (p.amount > 0) a.gross += p.amount;
-      if (p.amount < 0) a.refund += Math.abs(p.amount);
+  const bills = await prisma.bill.findMany({ where });
 
-      a.net += p.amount;
-
-      if (p.mode === "CASH") a.cash += p.amount;
-      if (p.mode === "UPI") a.upi += p.amount;
-      if (p.mode === "CARD") a.card += p.amount;
-
+  const summary = bills.reduce(
+    (a, b) => {
+      a.gross += b.total;
+      a.net += b.total;
       return a;
     },
     { gross: 0, refund: 0, net: 0, cash: 0, upi: 0, card: 0 }
@@ -1054,6 +1299,284 @@ app.get("/reports/audit", async (_req, res) => {
   res.json(logs);
 });
 
+// ───── REPORT MANAGEMENT ─────
+
+app.get("/reports/orders", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(200, Math.max(1, Number(req.query.pageSize ?? 50)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const where = {
+    createdAt: { gte: start, lt: end },
+  };
+
+  const [data, total] = await prisma.$transaction([
+    prisma.order.findMany({
+      where,
+      orderBy: { createdAt: "asc" },
+      skip,
+      take: pageSize,
+      include: {
+        items: true,
+        bills: true,
+      },
+    }),
+
+    prisma.order.count({ where }),
+  ]);
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+app.get("/reports/order-items", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const where = {
+    order: {
+      createdAt: { gte: start, lt: end },
+    },
+  };
+
+  const [data, total] = await prisma.$transaction([
+    prisma.orderItem.findMany({
+      where,
+      skip,
+      take: pageSize,
+      orderBy: {
+        order: { createdAt: "asc" },
+      },
+      include: {
+        menuItem: {
+          select: { id: true, name: true },
+        },
+        order: {
+          select: {
+            id: true,
+            orderType: true,
+            status: true,
+            tableNo: true,
+            session: true,
+            createdAt: true,
+          },
+        },
+      },
+    }),
+
+    prisma.orderItem.count({ where }),
+  ]);
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+app.get("/reports/bills", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const where = {
+    createdAt: { gte: start, lt: end },
+  };
+
+  const [bills, total] = await prisma.$transaction([
+    prisma.bill.findMany({
+      where,
+      skip,
+      take: pageSize,
+      orderBy: { createdAt: "asc" },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderType: true,
+            status: true,
+            tableNo: true,
+            session: true,
+            createdAt: true,
+          },
+        },
+        payments: {
+          select: {
+            amount: true,
+            mode: true,
+            createdAt: true,
+          },
+        },
+      },
+    }),
+
+    prisma.bill.count({ where }),
+  ]);
+
+  const data = bills.map(b => {
+    const paidAmount = b.payments.reduce(
+      (sum, p) => sum + p.amount,
+      0
+    );
+
+    return {
+      billId: b.id,
+      billStatus: b.status,
+      billTotal: b.total,
+      paidAmount,
+      balance: b.total - paidAmount,
+      createdAt: b.createdAt,
+      order: b.order,
+      payments: b.payments,
+    };
+  });
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+app.get("/reports/payments", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const [data, total] = await prisma.$transaction([
+    prisma.payment.findMany({
+      where: {
+        createdAt: { gte: start, lt: end },
+      },
+      orderBy: { createdAt: "asc" },
+      skip,
+      take: pageSize,
+      include: {
+        bill: {
+          include: {
+            order: true,
+          },
+        },
+      },
+    }),
+
+    prisma.payment.count({
+      where: {
+        createdAt: { gte: start, lt: end },
+      },
+    }),
+  ]);
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+// ───── SETTINGS MANAGEMENT ─────
+
+app.get("/settings", async (_req, res) => {
+  const list = await getAllSettings();
+  res.json(list);
+});
+
+app.get("/settings/:key", async (req, res) => {
+  const key = req.params.key as SettingKey;
+
+  if (!(key in SETTINGS_DEFAULTS)) {
+    return res.status(400).json({
+      error: "Unknown setting key",
+    });
+  }
+
+  const defaultValue = SETTINGS_DEFAULTS[key];
+  const value = await getSetting(key, defaultValue);
+
+  res.json(value);
+});
+
+app.patch("/settings/:key", async (req, res) => {
+  const key = req.params.key as SettingKey;
+
+  if (!(key in SETTINGS_DEFAULTS)) {
+    return res.status(400).json({
+      error: "Unknown setting key",
+    });
+  }
+
+  const updated = await updateSetting(key, req.body.value);
+  res.json(updated.value);
+});
+
 ///////////////////////////////////////////////////////////////
 
 app.listen(PORT, () => {
@@ -1065,5 +1588,6 @@ setInterval(() => {
 }, 15000);
 
 setInterval(() => {
-  autoCancelStaleOrders().catch(console.error);
+  autoCancelStaleOrders().catch(() => {});
+  autoCancelStaleKitchenTickets().catch(() => {});
 }, 30 * 60 * 1000);

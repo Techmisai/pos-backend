@@ -8,6 +8,14 @@ export async function closeDay(date: Date) {
   const end = new Date(start);
   end.setDate(end.getDate() + 1);
 
+  const existingDayClose = await prisma.dayClose.findFirst({
+    where: { date: start },
+  });
+
+  if (existingDayClose) {
+    throw new Error("Day already closed");
+  }
+
   const payments = await prisma.payment.findMany({
     where: { createdAt: { gte: start, lt: end } },
   });

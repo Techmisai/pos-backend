@@ -1,11 +1,18 @@
 import { prisma } from "../db/prisma";
 import { pushOutbox } from "../sync/outbox";
+import { getSetting } from "../services/settings.service";
 import { ORDER_STATUS } from "../constants";
 
-const HOURS_48 = 48 * 60 * 60 * 1000;
+const HOURS_12 = 12 * 60 * 60 * 1000;
 
 export async function autoCancelStaleOrders() {
-  const cutoff = new Date(Date.now() - HOURS_48);
+  const cfg = await getSetting("autoCancel", { hours: 48 });
+
+  if (!cfg.hours || cfg.hours <= 0) return;
+
+  const cutoff = new Date(
+    Date.now() - cfg.hours * 60 * 60 * 1000
+  );
 
   const orders = await prisma.order.findMany({
     where: {
@@ -13,55 +20,34 @@ export async function autoCancelStaleOrders() {
       status: { notIn: ["COMPLETED", "CANCELLED"] },
     },
     include: {
-      bills: {
-        where: { status: { in: ["UNPAID", "PAID"] } },
-      },
+      bills: true,
     },
   });
 
   for (const order of orders) {
-    for (const bill of order.bills) {
-      const payments = await prisma.payment.findMany({
-        where: { billId: bill.id },
-      });
+    const hasPaidBill = order.bills.some(
+      bill => bill.status === "PAID"
+    );
 
-      const refundedAmount = payments.reduce((s, p) => s + p.amount, 0);
+    if (hasPaidBill) {
+      continue;
+    }
 
-      if (refundedAmount > 0) {
-        await prisma.payment.create({
-          data: {
-            billId: bill.id,
-            amount: -refundedAmount,
-            mode: "REFUND",
-          },
-        });
-      }
+    const unpaidBills = order.bills.filter(
+      bill => bill.status === "UNPAID"
+    );
 
+    for (const bill of unpaidBills) {
       await prisma.bill.update({
         where: { id: bill.id },
         data: { status: "CANCELLED" },
       });
 
-      await prisma.order.update({
-        where: { id: order.id },
-        data: { status: "CREATED" },
-      });
-
-      if (order.orderType === "DINE_IN" && order.tableNo) {
-        await prisma.table.updateMany({
-          where: {
-            name: order.tableNo,
-            status: { not: "MAINTENANCE" },
-          },
-          data: { status: "OCCUPIED" },
-        });
-      }
-
       await prisma.auditLog.create({
         data: {
           action: "AUTO_CANCEL_BILL",
           entityId: bill.id,
-          reason: "Auto-cancel after 48h inactivity",
+          reason: `Auto-cancel after ${cfg.hours}h inactivity`,
         },
       });
 
@@ -92,7 +78,7 @@ export async function autoCancelStaleOrders() {
       data: {
         action: "AUTO_CANCEL_ORDER",
         entityId: order.id,
-        reason: "Auto-cancel after 48h inactivity",
+        reason: `Auto-cancel after ${cfg.hours}h inactivity`,
       },
     });
 
@@ -101,6 +87,43 @@ export async function autoCancelStaleOrders() {
       entityId: order.id,
       action: "AUTO_CANCEL",
       payload: cancelledOrder,
+    });
+  }
+}
+
+export async function autoCancelStaleKitchenTickets() {
+  const cutoff = new Date(Date.now() - HOURS_12);
+
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: {
+      createdAt: { lt: cutoff },
+      status: "OPEN",
+    },
+    include: {
+      items: true,
+    },
+  });
+
+  for (const ticket of tickets) {
+    await prisma.kitchenItem.updateMany({
+      where: {
+        kitchenId: ticket.id,
+        status: { notIn: ["DONE", "CANCELLED"] },
+      },
+      data: { status: "CANCELLED" },
+    });
+
+    await prisma.kitchenTicket.update({
+      where: { id: ticket.id },
+      data: { status: "CANCELLED" },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: "AUTO_CANCEL_KITCHEN_TICKET",
+        entityId: ticket.id,
+        reason: "Auto-cancel after 12h inactivity",
+      },
     });
   }
 }

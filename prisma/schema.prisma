@@ -74,7 +74,12 @@ model AuditLog {
 model Bill {
   id        String   @id @default(uuid())
   orderId   String
-  total     Int
+  
+  subtotal  Int      // sum(qty * price)
+  gstRate   Int      // percentage (eg: 5, 12, 18)
+  gstAmount Int     // calculated & stored
+  total     Int      // subtotal + gstAmount
+
   status    String // UNPAID | PAID | CANCELLED
   createdAt DateTime @default(now())
 
@@ -96,7 +101,7 @@ model Payment {
 
 model DayClose {
   id         String   @id @default(uuid())
-  date       DateTime // day being closed (00:00)
+  date       DateTime @unique
   totalSales Int
   cashTotal  Int
   upiTotal   Int
@@ -148,4 +153,10 @@ model KitchenItem {
 
   kitchen   KitchenTicket @relation(fields: [kitchenId], references: [id])
   orderItem OrderItem     @relation(fields: [orderItemId], references: [id])
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
 }

@@ -1,5 +1,6 @@
 import { prisma } from "../db/prisma";
 import { pushOutbox } from "../sync/outbox";
+import { applyGst, parseGstSetting } from "../utils/gstCalculate";
 
 export async function createBillFromOrder(orderId: string) {
   const order = await prisma.order.findUnique({
@@ -31,12 +32,51 @@ export async function createBillFromOrder(orderId: string) {
     throw new Error("No items in order");
   }
 
-  const total = items.reduce((sum, i) => sum + i.qty * i.price, 0);
+  const subTotal = items.reduce(
+    (sum, i) => sum + i.qty * i.price,
+    0
+  );
+
+  const gstRow = await prisma.setting.findUnique({
+    where: { key: "gst" },
+  });
+
+  const gstConfig = parseGstSetting(gstRow?.value ?? null);
+
+  let gstRate = 0;
+  let gstAmount = 0;
+  let total = subTotal;
+
+  if (gstConfig.enabled) {
+    gstRate = gstConfig.rate;
+
+    if (gstConfig.priceIncludesTax) {
+      const base = Math.round(
+        (subTotal * 100) / (100 + gstRate)
+      );
+
+      gstAmount = subTotal - base;
+      total = subTotal;
+    }
+    else {
+      const result = applyGst(
+        subTotal,
+        gstRate,
+        gstConfig.rounding
+      );
+
+      gstAmount = result.gstAmount;
+      total = result.total;
+    }
+  }
 
   const bill = await prisma.$transaction(async (tx) => {
     const b = await tx.bill.create({
       data: {
         orderId,
+        subtotal: subTotal,
+        gstRate,
+        gstAmount,
         total,
         status: "UNPAID",
       },
@@ -56,6 +96,7 @@ export async function createBillFromOrder(orderId: string) {
         data: { status: "BILLING" },
       });
     }
+
     return b;
   });
 
