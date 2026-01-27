@@ -21,6 +21,11 @@ export const SETTINGS_DEFAULTS = {
 
   autoCancel: {
     hours: 48,
+    enabled: true,
+  },
+
+  autoSession: {
+    enabled: false,
   },
 
   receipt: {

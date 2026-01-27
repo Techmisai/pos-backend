@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { prisma } from "./db/prisma";
+import { runAllSeeds } from "../prisma/seed/seed";
 import { ORDER_TYPES } from "./constants";
 import swaggerUi from "swagger-ui-express";
 import { swaggerSpec } from "./swagger";
@@ -23,6 +24,8 @@ import { posLockGuard } from "./middlewares/posLock.middleware";
 import { SettingKey, SETTINGS_DEFAULTS } from "./services/settings.default";
 import { generateBillingReceipt } from "./services/receipts/billing.receipt";
 import { generateOrderReceipt } from "./services/receipts/order.receipt";
+import { autoSwitchSession, isAutoSessionEnabled } from "./services/session.service";
+import { hasSessionConflict } from "./utils/sessionTime";
 
 const app = express();
 const PORT = 3000;
@@ -32,6 +35,16 @@ app.use(cors());
 app.use(express.json());
 app.use(posLockGuard);
 app.use("/swagger", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+
+// async function bootstrap() {
+//   if (
+//     process.env.NODE_ENV === "development"
+//   ) {
+//     await runAllSeeds();
+//   }
+// }
+
+// bootstrap();
 
 app.get("/health", async (_req, res) => {
   try {
@@ -379,7 +392,21 @@ app.patch("/menu/items/:id/enable", async (req, res) => {
   res.json(item);
 });
 
+app.patch("/menu/items/:id/sessionOverride", async (req, res) => {
+  const { id } = req.params;
+  const { sessionOverride } = req.body;
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: { sessionOverride },
+  });
+
+  res.json(item);
+});
+
 app.get("/menu/items", async (_req, res) => {
+  await autoSwitchSession().catch(() => {});
+
   const activeSession = await prisma.session.findFirst({
     where: { isActive: true },
   });
@@ -390,7 +417,10 @@ app.get("/menu/items", async (_req, res) => {
   };
 
   if (activeSession) {
-    where.session = activeSession.name;
+    where.OR = [
+      { session: activeSession.name },
+      { sessionOverride: true },
+    ];
   }
 
   const items = await prisma.menuItem.findMany({
@@ -454,7 +484,13 @@ app.get("/sessions", async (_req, res) => {
 });
 
 app.post("/sessions", async (req, res) => {
-  const { name } = req.body;
+  const { name, startTime, endTime } = req.body;
+
+  if (await isAutoSessionEnabled()) {
+    return res.status(403).json({
+      error: "Auto session is enabled, Please disable it to create/edit manual sessions",
+    });
+  }
 
   if (!name || !name.trim()) {
     return res.status(400).json({
@@ -462,9 +498,46 @@ app.post("/sessions", async (req, res) => {
     });
   }
 
+  if (
+    (startTime && !/^\d{2}:\d{2}$/.test(startTime)) ||
+    (endTime && !/^\d{2}:\d{2}$/.test(endTime))
+  ) {
+    return res.status(400).json({
+      error: "Invalid time format (HH:mm required)",
+    });
+  }
+
+  if (
+    startTime &&
+    endTime &&
+    startTime === endTime
+  ) {
+    return res.status(400).json({
+      error: "Start time and end time cannot be same",
+    });
+  }
+
+  if (startTime && endTime) {
+    const conflict = await hasSessionConflict(
+      null,
+      startTime,
+      endTime
+    );
+
+    if (conflict) {
+      return res.status(400).json({
+        error: `Session timing conflicts with "${conflict.name}" (${conflict.startTime} - ${conflict.endTime})`,
+      });
+    }
+  }
+
   try {
     const session = await prisma.session.create({
-      data: { name: name.trim() },
+      data: {
+        name: name.trim(),
+        ...(startTime && { startTime }),
+        ...(endTime && { endTime }),
+      },
     });
 
     res.json(session);
@@ -480,6 +553,83 @@ app.post("/sessions", async (req, res) => {
       error: "Failed to create session",
     });
   }
+});
+
+app.patch("/sessions/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, startTime, endTime } = req.body;
+
+  if (await isAutoSessionEnabled()) {
+    return res.status(403).json({
+      error: "Auto session is enabled, Please disable it to create/edit manual sessions",
+    });
+  }
+
+  const existing = await prisma.session.findUnique({
+    where: { id },
+  });
+
+  if (!existing || existing.isDeleted) {
+    return res.status(404).json({
+      error: "Session not found",
+    });
+  }
+
+  if (existing.isActive) {
+    return res.status(400).json({
+      error: "Cannot edit active session",
+    });
+  }
+
+  if (name !== undefined && !name.trim()) {
+    return res.status(400).json({
+      error: "Session name required",
+    });
+  }
+
+  if (
+    (startTime !== undefined && !/^\d{2}:\d{2}$/.test(startTime)) ||
+    (endTime !== undefined && !/^\d{2}:\d{2}$/.test(endTime))
+  ) {
+    return res.status(400).json({
+      error: "Invalid time format (HH:mm required)",
+    });
+  }
+
+  if (
+    startTime !== undefined &&
+    endTime !== undefined &&
+    startTime === endTime
+  ) {
+    return res.status(400).json({
+      error: "Start time and end time cannot be same",
+    });
+  }
+
+  if (startTime !== undefined && endTime !== undefined) {
+    const conflict = await hasSessionConflict(
+      id,
+      startTime,
+      endTime
+    );
+
+    if (conflict) {
+      return res.status(400).json({
+        error: `Session timing conflicts with "${conflict.name}" (${conflict.startTime} - ${conflict.endTime})`,
+      });
+    }
+  }
+
+  const session = await prisma.session.update({
+    where: { id },
+    data: {
+      ...(name !== undefined && { name: name.trim() }),
+      ...(startTime !== undefined && { startTime }),
+      ...(endTime !== undefined && { endTime }),
+    },
+  });
+
+  res.json(session);
 });
 
 app.delete("/sessions/:id", async (req, res) => {
@@ -510,37 +660,6 @@ app.delete("/sessions/:id", async (req, res) => {
     message: "Session deleted (soft)",
     session: deleted,
   });
-});
-
-app.patch("/sessions/:id", async (req, res) => {
-  const { id } = req.params;
-  const { name } = req.body;
-  const existing = await prisma.session.findUnique({ where: { id } });
-
-  if (!name || !name.trim()) {
-    return res.status(400).json({
-      error: "Session name required",
-    });
-  }
-
-  if (existing?.isActive) {
-    return res.status(400).json({
-      error: "Cannot rename active session",
-    });
-  }
-
-  try {
-    const session = await prisma.session.update({
-      where: { id },
-      data: { name: name.trim() },
-    });
-
-    res.json(session);
-  } catch (err) {
-    res.status(404).json({
-      error: "Session not found",
-    });
-  }
 });
 
 app.post("/sessions/switch", async (req, res) => {
@@ -763,88 +882,6 @@ app.patch("/tables/:id/status", async (req, res) => {
 });
 
 // ───── KITCHEN MANAGEMENT ─────
-
-// app.post("/kitchen/send/:orderId", async (req, res) => {
-  
-//   if (!(await isKitchenEnabled())) {
-//     return res.json({
-//       skipped: true,
-//       reason: "Kitchen disabled",
-//     });
-//   }
-
-//   const { orderId } = req.params;
-
-//   const order = await prisma.order.findUnique({
-//     where: { id: orderId },
-//     include: { items: true },
-//   });
-
-//   if (!order) {
-//     return res.status(404).json({ error: "Order not found" });
-//   }
-
-//   const lastTicket = await prisma.kitchenTicket.findFirst({
-//     where: { orderId },
-//     orderBy: { seq: "desc" },
-//   });
-
-//   const kitchen = await prisma.kitchenTicket.create({
-//     data: {
-//       orderId,
-//       seq: (lastTicket?.seq ?? 0) + 1,
-//       status: "OPEN",
-//       isCapNotified: false,
-//     },
-//   });
-
-//   const previousKitchenItems = await prisma.kitchenItem.findMany({
-//     where: {
-//       kitchen: { orderId },
-//     },
-//     select: {
-//       orderItemId: true,
-//       qty: true,
-//     },
-//   });
-
-//   const sentQtyMap = new Map<string, number>();
-
-//   for (const item of previousKitchenItems) {
-//     sentQtyMap.set(
-//       item.orderItemId,
-//       (sentQtyMap.get(item.orderItemId) ?? 0) + item.qty
-//     );
-//   }
-
-//   const deltaItems = [];
-
-//   for (const orderItem of order.items) {
-//     const alreadySentQty = sentQtyMap.get(orderItem.id) ?? 0;
-//     const deltaQty = orderItem.qty - alreadySentQty;
-
-//     if (deltaQty > 0) {
-//       deltaItems.push({
-//         kitchenId: kitchen.id,
-//         orderItemId: orderItem.id,
-//         qty: deltaQty,
-//         status: "PENDING",
-//       });
-//     }
-//   }
-
-//   if (deltaItems.length > 0) {
-//     await prisma.kitchenItem.createMany({
-//       data: deltaItems,
-//     });
-//   }
-
-//   res.json({
-//     kitchenId: kitchen.id,
-//     ticketSeq: kitchen.seq,
-//     addedItems: deltaItems.length,
-//   });
-// });
 
 app.post("/kitchen/send/:orderId", async (req, res) => {
   if (!(await isKitchenEnabled())) {
@@ -1585,6 +1622,10 @@ app.listen(PORT, () => {
 
 setInterval(() => {
   runSyncOnce().catch(console.error);
+}, 15000);
+
+setInterval(() => {
+  autoSwitchSession().catch(() => {});
 }, 15000);
 
 setInterval(() => {

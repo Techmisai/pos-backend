@@ -3,31 +3,31 @@ import { Prisma } from "@prisma/client";
 
 type JsonValue = Prisma.InputJsonValue;
 
+/* ───────── HELPERS ───────── */
+
 export async function isKitchenEnabled() {
-  const kitchen = await getSetting("kitchen", { enabled: true });
+  const kitchen = await getSetting("kitchen", {
+    enabled: true,
+  });
   return kitchen.enabled;
 }
+
+/* ───────── CORE SETTINGS API ───────── */
 
 export async function getSetting<T extends JsonValue>(
   key: string,
   defaultValue: T
 ): Promise<T> {
-  const existing = await prisma.setting.findUnique({
+  const setting = await prisma.setting.upsert({
     where: { key },
-  });
-
-  if (existing) {
-    return existing.value as T;
-  }
-
-  const created = await prisma.setting.create({
-    data: {
+    update: {},
+    create: {
       key,
       value: defaultValue,
     },
   });
 
-  return created.value as T;
+  return setting.value as T;
 }
 
 export async function updateSetting(

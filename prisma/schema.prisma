@@ -17,6 +17,8 @@ model User {
 model Session {
   id        String   @id @default(uuid())
   name      String   @unique
+  startTime String @default("00:00")
+  endTime   String @default("00:00")
   isDeleted Boolean  @default(false)
   isActive  Boolean  @default(false)
   createdAt DateTime @default(now())
@@ -28,6 +30,7 @@ model MenuItem {
   price     Int
   isEnabled Boolean  @default(true)
   isActive  Boolean  @default(true)
+  sessionOverride  Boolean  @default(false)
   session   String // session name
   createdAt DateTime @default(now())
 

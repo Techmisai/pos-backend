@@ -1,7 +1,7 @@
 import { prisma } from "../../src/db/prisma";
 import { USER_ROLES } from "../../src/constants";
 
-async function seedUsers() {
+export async function seedUsers() {
   await prisma.user.createMany({
     data: [
       {

@@ -1,7 +1,7 @@
 import { prisma } from "../../src/db/prisma";
 import { SESSIONS } from "../../src/constants";
 
-async function seedSessions() {
+export async function seedSessions() {
   await prisma.session.createMany({
     data: [
       { name: SESSIONS.MORNING, isActive: true },

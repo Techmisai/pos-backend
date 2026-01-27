@@ -1,7 +1,7 @@
 import { prisma } from "../../src/db/prisma";
 import { SESSIONS } from "../../src/constants";
 
-async function seedMenuItems() {
+export async function seedMenuItems() {
   await prisma.menuItem.createMany({
     data: [
       { name: "Idly", price: 40, session: SESSIONS.MORNING },

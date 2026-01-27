@@ -1,12 +1,12 @@
-import { prisma } from "../db/prisma";
+import { prisma } from "../../src/db/prisma";
 
 export async function seedSettings() {
   const defaults = [
     {
       key: "gst",
       value: {
-        enabled: false,
-        percentage: 0,
+        enabled: true,
+        percentage: 5,
         priceIncludesTax: false,
       },
     },
@@ -26,9 +26,15 @@ export async function seedSettings() {
       },
     },
     {
+      key: "autoSession",
+      value: {
+        enabled: false,
+      },
+    },
+    {
       key: "receipt",
       value: {
-        restaurantName: "Hotel",
+        restaurantName: "Hotel restaurant",
         gstin: "33AAAAA0000A1Z5",
         header: "Welcome",
         footer: "Thank you!",
