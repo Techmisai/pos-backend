@@ -14,6 +14,12 @@ export async function updateOrderStatus(
     throw new Error("Order not found");
   }
 
+  const isExternalDeliveryFastComplete =
+    order.orderType === "DELIVERY" &&
+    order.externalOrderId !== null &&
+    order.status === ORDER_STATUS.CREATED &&
+    nextStatus === ORDER_STATUS.COMPLETED;
+
   const validFlow: Record<string, string[]> = {
     [ORDER_STATUS.CREATED]: [ORDER_STATUS.PREPARING],
     [ORDER_STATUS.PREPARING]: [ORDER_STATUS.READY],
@@ -22,20 +28,20 @@ export async function updateOrderStatus(
 
   const allowedNext = validFlow[order.status] || [];
 
-  if (!allowedNext.includes(nextStatus)) {
+  if (!isExternalDeliveryFastComplete && !allowedNext.includes(nextStatus)) {
     throw new Error(
       `Invalid status transition from ${order.status} to ${nextStatus}`
     );
   }
 
   const updated = await prisma.order.update({
-      where: { id: orderId },
-      data: { status: nextStatus },
-    });
+    where: { id: orderId },
+    data: { status: nextStatus },
+  });
 
   if (
     updated.orderType === "DINE_IN" &&
-    nextStatus === "COMPLETED" &&
+    nextStatus === ORDER_STATUS.COMPLETED &&
     updated.tableNo
   ) {
     await prisma.table.updateMany({

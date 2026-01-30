@@ -3,16 +3,37 @@ import { Prisma } from "@prisma/client";
 
 type JsonValue = Prisma.InputJsonValue;
 
-/* ───────── HELPERS ───────── */
+export type SystemSetting = {
+  kitchenEnabled: boolean;
+  syncEnabled: boolean;
+  posLocked: boolean;
+  lockReason: string | null;
+};
 
-export async function isKitchenEnabled() {
-  const kitchen = await getSetting("kitchen", {
-    enabled: true,
+export async function getSystemSetting(): Promise<SystemSetting> {
+  return getSetting<SystemSetting>("system", {
+    kitchenEnabled: true,
+    syncEnabled: true,
+    posLocked: false,
+    lockReason: null,
   });
-  return kitchen.enabled;
 }
 
-/* ───────── CORE SETTINGS API ───────── */
+export async function isKitchenEnabled(): Promise<boolean> {
+  const system = await getSystemSetting();
+  return system.kitchenEnabled;
+}
+
+export async function isPosLocked(): Promise<{
+  locked: boolean;
+  reason: string | null;
+}> {
+  const system = await getSystemSetting();
+  return {
+    locked: system.posLocked,
+    reason: system.lockReason,
+  };
+}
 
 export async function getSetting<T extends JsonValue>(
   key: string,
@@ -34,6 +55,26 @@ export async function updateSetting(
   key: string,
   value: JsonValue
 ) {
+  if (key === "system") {
+    const v = value as any;
+
+    value = {
+      kitchenEnabled: !!v.kitchenEnabled,
+      syncEnabled: !!v.syncEnabled,
+      posLocked: !!v.posLocked,
+      lockReason: v.posLocked
+        ? v.lockReason ?? "Locked by admin"
+        : null,
+    };
+  }
+
+  if (key === "autoCancel") {
+    const v = value as any;
+    value = {
+      afterHours: Number(v.afterHours) || 48,
+    };
+  }
+
   return prisma.setting.upsert({
     where: { key },
     update: { value },

@@ -34,6 +34,7 @@ model MenuItem {
   session   String // session name
   createdAt DateTime @default(now())
 
+  externalMaps ExternalMenuMap[]
   orderItems OrderItem[]
 }
 
@@ -45,10 +46,22 @@ model Order {
   session   String   @default("UNKNOWN")
   createdAt DateTime @default(now())
 
+  source                  OrderSource @default(POS)
+  externalOrderId           String?
+  isDeliveryOrderCompleted  Boolean     @default(false)
+
   items OrderItem[]
   bills Bill[]
 
   kitchenTickets KitchenTicket[]
+
+  @@unique([source, externalOrderId])
+}
+
+enum OrderSource {
+  POS
+  SWIGGY
+  ZOMATO
 }
 
 model OrderItem {
@@ -109,6 +122,7 @@ model DayClose {
   cashTotal  Int
   upiTotal   Int
   cardTotal  Int
+  refundTotal  Int
   createdAt  DateTime @default(now())
 }
 
@@ -162,4 +176,24 @@ model Setting {
   key       String   @id
   value     Json
   updatedAt DateTime @updatedAt
+}
+
+model ExternalMenuMap {
+  id              String   @id @default(uuid())
+
+  menuItemId      String
+  platform        ExternalPlatform
+  externalItemId  String
+
+  menuItem        MenuItem @relation(fields: [menuItemId], references: [id])
+
+  createdAt       DateTime @default(now())
+
+  @@unique([platform, externalItemId])
+  @@index([menuItemId])
+}
+
+enum ExternalPlatform {
+  SWIGGY
+  ZOMATO
 }

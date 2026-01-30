@@ -21,18 +21,17 @@ export async function posLockGuard(
     return next();
   }
 
-  const lock = await getSetting(
-    "pos.lock",
-    { enabled: false, reason: null }
-  );
+  const system = await getSetting("system", {
+    kitchenEnabled: true,
+    syncEnabled: true,
+    posLocked: false,
+    lockReason: null,
+  });
 
-  // console.log("🔒 POS LOCK CHECK →", req.method, path);
-  // console.log("🔒 POS LOCK VALUE →", lock);
-
-  if (lock.enabled) {
+  if (system.posLocked) {
     return res.status(423).json({
       error: "POS is locked by admin",
-      reason: lock.reason,
+      reason: system.lockReason,
     });
   }
 

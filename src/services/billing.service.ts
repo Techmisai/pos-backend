@@ -9,6 +9,10 @@ export async function createBillFromOrder(orderId: string) {
 
   if (!order) throw new Error("Order not found");
 
+  if (order.source !== "POS") {
+    throw new Error("External orders cannot be billed in POS");
+  }
+
   if (order.status === "CANCELLED" || order.status === "COMPLETED") {
     throw new Error("Order is closed");
   }

@@ -6,8 +6,9 @@ export async function seedSettings() {
       key: "gst",
       value: {
         enabled: true,
-        percentage: 5,
+        rate: 5,
         priceIncludesTax: false,
+        rounding: "NEAREST",
       },
     },
     {
@@ -16,12 +17,12 @@ export async function seedSettings() {
         kitchenEnabled: true,
         syncEnabled: true,
         posLocked: false,
+        lockReason: null,
       },
     },
     {
       key: "autoCancel",
       value: {
-        enabled: true,
         afterHours: 48,
       },
     },
@@ -34,10 +35,10 @@ export async function seedSettings() {
     {
       key: "receipt",
       value: {
-        restaurantName: "Hotel restaurant",
+        restaurantName: "Hotel Restaurant",
         gstin: "33AAAAA0000A1Z5",
-        header: "Welcome",
-        footer: "Thank you!",
+        header: "WELCOME",
+        footer: "Thank you! Visit again",
         showGstBreakup: true,
       },
     },
@@ -46,8 +47,10 @@ export async function seedSettings() {
   for (const s of defaults) {
     await prisma.setting.upsert({
       where: { key: s.key },
-      update: {},
+      update: { value: s.value },
       create: s,
     });
   }
+
+  console.log("✅ Settings seeded");
 }

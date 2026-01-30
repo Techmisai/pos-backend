@@ -3,6 +3,7 @@ import axios from "axios";
 import { getSetting } from "../services/settings.service";
 
 const SERVER_URL = process.env.SYNC_SERVER_URL!;
+const url = `${SERVER_URL}/sync/events`;
 const POS_ID = process.env.POS_ID!;
 const BATCH_SIZE = 50;
 
@@ -23,7 +24,7 @@ export async function runSyncOnce() {
 
   try {
     const res = await axios.post(
-      SERVER_URL,
+      url,
       {
         pos_id: POS_ID,
         events: events.map(e => ({

@@ -18,7 +18,3 @@ export async function seedUsers() {
 
   console.log("✅ Users seeded");
 }
-
-seedUsers()
-  .catch(console.error)
-  .finally(() => prisma.$disconnect());

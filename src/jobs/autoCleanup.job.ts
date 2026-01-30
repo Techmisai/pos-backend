@@ -6,12 +6,12 @@ import { ORDER_STATUS } from "../constants";
 const HOURS_12 = 12 * 60 * 60 * 1000;
 
 export async function autoCancelStaleOrders() {
-  const cfg = await getSetting("autoCancel", { hours: 48 });
+  const cfg = await getSetting("autoCancel", { afterHours: 48 });
 
-  if (!cfg.hours || cfg.hours <= 0) return;
+  if (!cfg.afterHours || cfg.afterHours <= 0) return;
 
   const cutoff = new Date(
-    Date.now() - cfg.hours * 60 * 60 * 1000
+    Date.now() - cfg.afterHours * 60 * 60 * 1000
   );
 
   const orders = await prisma.order.findMany({
@@ -47,7 +47,7 @@ export async function autoCancelStaleOrders() {
         data: {
           action: "AUTO_CANCEL_BILL",
           entityId: bill.id,
-          reason: `Auto-cancel after ${cfg.hours}h inactivity`,
+          reason: `Auto-cancel after ${cfg.afterHours}h inactivity`,
         },
       });
 
@@ -78,7 +78,7 @@ export async function autoCancelStaleOrders() {
       data: {
         action: "AUTO_CANCEL_ORDER",
         entityId: order.id,
-        reason: `Auto-cancel after ${cfg.hours}h inactivity`,
+        reason: `Auto-cancel after ${cfg.afterHours}h inactivity`,
       },
     });
 

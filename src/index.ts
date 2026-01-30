@@ -26,6 +26,11 @@ import { generateBillingReceipt } from "./services/receipts/billing.receipt";
 import { generateOrderReceipt } from "./services/receipts/order.receipt";
 import { autoSwitchSession, isAutoSessionEnabled } from "./services/session.service";
 import { hasSessionConflict } from "./utils/sessionTime";
+import { createExternalOrder } from "./services/externalOrder.service";
+import { pollExternalOrders } from "./services/externalPoller.service";
+import { assertPosEditableOrder } from "./guards/externalOrder.guard";
+import { completeDeliveryOrder, getOrderWithBill } from "./services/orderQuery.service";
+import { getExternalMenuMappings, saveExternalMenuMapping } from "./services/externalMenuMap.service";
 
 const app = express();
 const PORT = 3000;
@@ -99,9 +104,43 @@ app.post("/orders", async (req, res) => {
   res.json(order);
 });
 
+app.post("/external/orders", async (req, res) => {
+  const key = req.headers["x-sync-key"];
+  if (key !== process.env.SYNC_API_KEY) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  try {
+    const order = await createExternalOrder(req.body);
+    res.json(order);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get("/orders/:orderId/with-bill", async (req, res) => {
+  try {
+    const data = await getOrderWithBill(req.params.orderId);
+    res.json(data);
+  } catch (e: any) {
+    res.status(404).json({ error: e.message });
+  }
+});
+
+app.patch("/orders/:orderId/delivery-complete", async (req, res) => {
+  try {
+    const order = await completeDeliveryOrder(req.params.orderId);
+    res.json(order);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
 app.post("/orders/:orderId/items", async (req, res) => {
   const { orderId } = req.params;
   const { menuItemId, qty } = req.body;
+
+  await assertPosEditableOrder(orderId);
 
   if (!menuItemId || qty <= 0) {
     return res.status(400).json({ error: "Invalid input" });
@@ -456,6 +495,39 @@ app.delete("/menu/items/:id", async (req, res) => {
   });
 });
 
+app.get("/external/menu-map", async (_req, res) => {
+  const data = await getExternalMenuMappings();
+  res.json(data);
+});
+
+app.post("/external/menu-map", async (req, res) => {
+  const { menuItemId, platform, externalItemIds } = req.body;
+
+  if (
+    !menuItemId ||
+    !platform ||
+    !Array.isArray(externalItemIds)
+  ) {
+    return res.status(400).json({
+      error: "Invalid payload",
+    });
+  }
+
+  try {
+    const result = await saveExternalMenuMapping({
+      menuItemId,
+      platform,
+      externalItemIds,
+    });
+
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({
+      error: e.message,
+    });
+  }
+});
+
 // ───── SESSION MANAGEMENT ─────
 
 app.get("/sessions/current", async (_req, res) => {
@@ -696,6 +768,18 @@ app.post("/sessions/switch", async (req, res) => {
   });
 
   res.json(session);
+});
+
+app.post("/sessions/deactivate-all", async (_req, res) => {
+  const result = await prisma.session.updateMany({
+    where: { isActive: true },
+    data: { isActive: false },
+  });
+
+  res.json({
+    message: "All sessions deactivated",
+    deactivatedCount: result.count,
+  });
 });
 
 // ───── TABLE MANAGEMENT ─────
@@ -1623,6 +1707,10 @@ app.listen(PORT, () => {
 setInterval(() => {
   runSyncOnce().catch(console.error);
 }, 15000);
+
+setInterval(() => {
+  pollExternalOrders().catch(() => {});
+}, 15_000);
 
 setInterval(() => {
   autoSwitchSession().catch(() => {});

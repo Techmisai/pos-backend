@@ -22,22 +22,37 @@ export async function closeDay(date: Date) {
 
   const totals = payments.reduce(
     (a, p) => {
-      a.total += p.amount;
-      if (p.mode === "CASH") a.cash += p.amount;
-      if (p.mode === "UPI") a.upi += p.amount;
-      if (p.mode === "CARD") a.card += p.amount;
+      if (p.amount > 0) {
+        a.gross += p.amount;
+        if (p.mode === "CASH") a.cash += p.amount;
+        if (p.mode === "UPI") a.upi += p.amount;
+        if (p.mode === "CARD") a.card += p.amount;
+      }
+      else if (p.amount < 0) {
+        a.refund += Math.abs(p.amount);
+      }
+
+      a.net = a.gross - a.refund;
       return a;
     },
-    { total: 0, cash: 0, upi: 0, card: 0 }
+    {
+      gross: 0,
+      refund: 0,
+      net: 0,
+      cash: 0,
+      upi: 0,
+      card: 0,
+    }
   );
 
   const dayClose = await prisma.dayClose.create({
     data: {
       date: start,
-      totalSales: totals.total,
+      totalSales: totals.net,
       cashTotal: totals.cash,
       upiTotal: totals.upi,
       cardTotal: totals.card,
+      refundTotal: totals.refund,
     },
   });
 

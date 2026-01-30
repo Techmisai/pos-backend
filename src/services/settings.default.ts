@@ -1,27 +1,20 @@
 export const SETTINGS_DEFAULTS = {
   gst: {
     enabled: false,
-    percentage: 0,
+    rate: 0,
     rounding: "ROUND" as "ROUND" | "FLOOR" | "CEIL",
     priceIncludesTax: false,
   },
 
-  "pos.lock": {
-    enabled: false,
-    reason: null as string | null,
-  },
-
-  sync: {
-    enabled: true,
-  },
-
-  kitchen: {
-    enabled: true,
+  system: {
+    kitchenEnabled: true,
+    syncEnabled: true,
+    posLocked: false,
+    lockReason: null as string | null,
   },
 
   autoCancel: {
-    hours: 48,
-    enabled: true,
+    afterHours: 48,
   },
 
   autoSession: {
@@ -35,7 +28,6 @@ export const SETTINGS_DEFAULTS = {
     footer: "Thank you!",
     showGstBreakup: true,
   },
-  
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS_DEFAULTS;
