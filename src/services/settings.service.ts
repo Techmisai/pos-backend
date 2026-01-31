@@ -1,5 +1,7 @@
 import { prisma } from "../db/prisma";
 import { Prisma } from "@prisma/client";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
 
 type JsonValue = Prisma.InputJsonValue;
 
@@ -74,6 +76,22 @@ export async function updateSetting(
       afterHours: Number(v.afterHours) || 48,
     };
   }
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_SETTING",
+      entityId: key,
+      reason: `Setting updated: ${key}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SETTING",
+    entityId: key,
+    action: "UPDATE",
+    payload: { key, value },
+  });
 
   return prisma.setting.upsert({
     where: { key },

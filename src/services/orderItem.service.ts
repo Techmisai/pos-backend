@@ -1,6 +1,6 @@
 import { prisma } from "../db/prisma";
 import { ORDER_STATUS } from "../constants";
-import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
 type AddItemInput = {
   orderId: string;
@@ -47,14 +47,15 @@ export async function addItemToOrder(input: AddItemInput) {
       },
     });
 
-    await pushOutbox({
-      entityType: "ORDER_ITEM",
-      entityId: item.id,
-      action: "UPDATE",
-      payload: item,
+    await prisma.auditLog.create({
+      data: {
+        action: "UPDATE_ORDER_ITEM_QTY",
+        entityId: item.id,
+        reason: `Order item quantity increased | orderId=${order.id} | menuItemId=${input.menuItemId} | +${input.qty}`,
+        performedByUserId: getCurrentUserId(),
+      },
     });
-  }
-  else {
+  } else {
     item = await prisma.orderItem.create({
       data: {
         orderId: input.orderId,
@@ -64,11 +65,13 @@ export async function addItemToOrder(input: AddItemInput) {
       },
     });
 
-    await pushOutbox({
-      entityType: "ORDER_ITEM",
-      entityId: item.id,
-      action: "CREATE",
-      payload: item,
+    await prisma.auditLog.create({
+      data: {
+        action: "CREATE_ORDER_ITEM",
+        entityId: item.id,
+        reason: `Order item added | orderId=${order.id} | menuItemId=${input.menuItemId} | qty=${input.qty}`,
+        performedByUserId: getCurrentUserId(),
+      },
     });
   }
 
@@ -97,11 +100,13 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
       where: { id: item.id },
     });
 
-    await pushOutbox({
-      entityType: "ORDER_ITEM",
-      entityId: item.id,
-      action: "DELETE",
-      payload: { orderId: item.orderId },
+    await prisma.auditLog.create({
+      data: {
+        action: "DELETE_ORDER_ITEM",
+        entityId: item.id,
+        reason: `Order item removed | orderId=${item.orderId} | delta=${input.delta}`,
+        performedByUserId: getCurrentUserId(),
+      },
     });
 
     return { removed: true };
@@ -112,11 +117,13 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
     data: { qty: newQty },
   });
 
-  await pushOutbox({
-    entityType: "ORDER_ITEM",
-    entityId: updated.id,
-    action: "UPDATE",
-    payload: updated,
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_ORDER_ITEM_QTY",
+      entityId: updated.id,
+      reason: `Order item quantity updated | orderId=${item.orderId} | delta=${input.delta} | newQty=${newQty}`,
+      performedByUserId: getCurrentUserId(),
+    },
   });
 
   return updated;

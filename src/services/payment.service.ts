@@ -1,4 +1,5 @@
 import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 import { pushOutbox } from "../sync/outbox";
 
 export async function addPayment(
@@ -60,6 +61,15 @@ export async function addPayment(
       });
     }
   }
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_PAYMENT",
+      entityId: payment.id,
+      reason: `Payment of ${amount} added`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
 
   await pushOutbox({
     entityType: "PAYMENT",

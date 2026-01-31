@@ -1,4 +1,5 @@
 import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 import { pushOutbox } from "../sync/outbox";
 
 export async function closeDay(date: Date) {
@@ -53,6 +54,15 @@ export async function closeDay(date: Date) {
       upiTotal: totals.upi,
       cardTotal: totals.card,
       refundTotal: totals.refund,
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_DAY_CLOSE",
+      entityId: dayClose.id,
+      reason: `Day closed for ${date.toDateString()}`,
+      performedByUserId: getCurrentUserId(),
     },
   });
 

@@ -1,4 +1,6 @@
 import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
 
 export async function getOrderWithBill(orderId: string) {
   const order = await prisma.order.findUnique({
@@ -51,6 +53,22 @@ export async function completeDeliveryOrder(orderId: string) {
       isDeliveryOrderCompleted: true,
       status: "COMPLETED",
     },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "COMPLETE_DELIVERY_ORDER",
+      entityId: updated.id,
+      reason: `Delivery order completed`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "COMPLETE_DELIVERY_ORDER",
+    entityId: orderId,
+    action: "COMPLETE_DELIVERY",
+    payload: updated,
   });
 
   return updated;

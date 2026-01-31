@@ -1,4 +1,5 @@
 import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 import { pushOutbox } from "../sync/outbox";
 import { applyGst, parseGstSetting } from "../utils/gstCalculate";
 
@@ -104,6 +105,15 @@ export async function createBillFromOrder(orderId: string) {
     return b;
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_BILL",
+      entityId: bill.id,
+      reason: "Bill created from order",
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
   await pushOutbox({
     entityType: "BILL",
     entityId: bill.id,
@@ -144,6 +154,7 @@ export async function cancelBill(billId: string, reason: string) {
       action: "CANCEL_BILL",
       entityId: billId,
       reason,
+      performedByUserId: getCurrentUserId(),
     },
   });
 

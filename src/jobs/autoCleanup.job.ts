@@ -2,6 +2,7 @@ import { prisma } from "../db/prisma";
 import { pushOutbox } from "../sync/outbox";
 import { getSetting } from "../services/settings.service";
 import { ORDER_STATUS } from "../constants";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
 const HOURS_12 = 12 * 60 * 60 * 1000;
 
@@ -48,6 +49,7 @@ export async function autoCancelStaleOrders() {
           action: "AUTO_CANCEL_BILL",
           entityId: bill.id,
           reason: `Auto-cancel after ${cfg.afterHours}h inactivity`,
+          performedByUserId: getCurrentUserId(),
         },
       });
 
@@ -79,6 +81,7 @@ export async function autoCancelStaleOrders() {
         action: "AUTO_CANCEL_ORDER",
         entityId: order.id,
         reason: `Auto-cancel after ${cfg.afterHours}h inactivity`,
+        performedByUserId: getCurrentUserId(),
       },
     });
 
@@ -123,6 +126,7 @@ export async function autoCancelStaleKitchenTickets() {
         action: "AUTO_CANCEL_KITCHEN_TICKET",
         entityId: ticket.id,
         reason: "Auto-cancel after 12h inactivity",
+        performedByUserId: getCurrentUserId(),
       },
     });
   }

@@ -1,6 +1,7 @@
 import { prisma } from "../db/prisma";
 import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
 export async function cancelOrder(orderId: string, reason: string) {
   const order = await prisma.order.findUnique({
@@ -38,6 +39,7 @@ export async function cancelOrder(orderId: string, reason: string) {
       action: "CANCEL_ORDER",
       entityId: orderId,
       reason,
+      performedByUserId: getCurrentUserId(),
     },
   });
 

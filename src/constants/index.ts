@@ -1,7 +1,12 @@
 export const USER_ROLES = {
   CASHIER_MANAGER: "cashier_manager",
   OWNER: "owner",
+  CAPTAIN: "captain",
+  KITCHEN_USER: "kitchenUser",
 } as const;
+
+export type UserRole =
+  typeof USER_ROLES[keyof typeof USER_ROLES];
 
 export const ORDER_TYPES = {
   DINE_IN: "DINE_IN",

@@ -1,20 +1,31 @@
 import { prisma } from "../../src/db/prisma";
-import { USER_ROLES } from "../../src/constants";
+import { encrypt } from "../../src/utils/crypto";
 
 export async function seedUsers() {
-  await prisma.user.createMany({
-    data: [
-      {
-        name: "Cashier / Manager",
-        role: USER_ROLES.CASHIER_MANAGER,
-      },
-      {
-        name: "Owner",
-        role: USER_ROLES.OWNER,
-      },
-    ],
-    skipDuplicates: true,
+  const username = "cashier";
+  const password = "1234";
+
+  const existing = await prisma.user.findFirst({
+    where: {
+      name: username,
+      isDeleted: false,
+    },
   });
 
-  console.log("✅ Users seeded");
+  if (existing) {
+    console.log("ℹ️ Cashier user already exists, skipping seed");
+    return;
+  }
+
+  await prisma.user.create({
+    data: {
+      name: username,
+      password: encrypt(password),
+      role: "cashier_manager",
+      isActive: true,
+      isDeleted: false,
+    },
+  });
+
+  console.log("✅ Default cashier user created");
 }

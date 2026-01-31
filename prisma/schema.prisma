@@ -10,8 +10,14 @@ datasource db {
 model User {
   id        String   @id @default(uuid())
   name      String
-  role      String // cashier_manager | owner
+  password  String
+  role      String   // cashier_manager | owner | captain | kitchenUser
+
+  isActive  Boolean  @default(true)
+  isDeleted Boolean  @default(false)
+
   createdAt DateTime @default(now())
+  auditLogs AuditLog[]
 }
 
 model Session {
@@ -77,14 +83,6 @@ model OrderItem {
   kitchenItems KitchenItem[]
 
   @@unique([orderId, menuItemId])
-}
-
-model AuditLog {
-  id        String   @id @default(uuid())
-  action    String // OVERRIDE_COMPLETE, CANCEL_ORDER, PRICE_OVERRIDE
-  entityId  String // orderId, etc.
-  reason    String?
-  createdAt DateTime @default(now())
 }
 
 model Bill {
@@ -196,4 +194,16 @@ model ExternalMenuMap {
 enum ExternalPlatform {
   SWIGGY
   ZOMATO
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  action    String // OVERRIDE_COMPLETE, CANCEL_ORDER, PRICE_OVERRIDE
+  entityId  String // orderId, etc.
+  reason    String?
+  createdAt DateTime @default(now())
+  performedByUserId String?
+  performedByUser   User?     @relation(fields: [performedByUserId], references: [id])
+
+  @@index([performedByUserId])
 }

@@ -1,6 +1,7 @@
 import { prisma } from "../db/prisma";
 import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
 type CreateOrderInput = {
   orderType: string;
@@ -42,6 +43,15 @@ export async function createOrder(input: CreateOrderInput) {
       data: { status: "OCCUPIED" },
     });
   }
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_ORDER",
+      entityId: order.id,
+      reason: "Order created",
+      performedByUserId: getCurrentUserId(),
+    },
+  });
 
   await pushOutbox({
     entityType: "ORDER",

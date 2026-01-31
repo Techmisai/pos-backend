@@ -1,6 +1,7 @@
 import { prisma } from "../db/prisma";
 import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
 export async function updateOrderStatus(
   orderId: string,
@@ -52,6 +53,15 @@ export async function updateOrderStatus(
       data: { status: "FREE" },
     });
   }
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_ORDER_STATUS",
+      entityId: updated.id,
+      reason: `Order status changed to ${nextStatus}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
 
   await pushOutbox({
     entityType: "ORDER",

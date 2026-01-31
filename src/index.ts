@@ -31,6 +31,11 @@ import { pollExternalOrders } from "./services/externalPoller.service";
 import { assertPosEditableOrder } from "./guards/externalOrder.guard";
 import { completeDeliveryOrder, getOrderWithBill } from "./services/orderQuery.service";
 import { getExternalMenuMappings, saveExternalMenuMapping } from "./services/externalMenuMap.service";
+import { createUser, deleteUser, listUsers, loginUser, setUserActive, updateUser } from "./services/user.service";
+import { attachUser } from "./middlewares/userContext.middleware";
+import { requireUser } from "./guards/requireUser";
+import { getCurrentUserId } from "./middlewares/requestContext.middleware";
+import { pushOutbox } from "./sync/outbox";
 
 const app = express();
 const PORT = 3000;
@@ -38,18 +43,17 @@ const API_KEY = process.env.SYNC_API_KEY;
 
 app.use(cors());
 app.use(express.json());
-app.use(posLockGuard);
 app.use("/swagger", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
-// async function bootstrap() {
-//   if (
-//     process.env.NODE_ENV === "development"
-//   ) {
-//     await runAllSeeds();
-//   }
-// }
+async function bootstrap() {
+  if (
+    process.env.NODE_ENV === "development"
+  ) {
+    await runAllSeeds();
+  }
+}
 
-// bootstrap();
+bootstrap();
 
 app.get("/health", async (_req, res) => {
   try {
@@ -91,17 +95,82 @@ app.use("/sync", (req, res, next) => {
   next();
 });
 
-// ───── ORDER MANAGEMENT ─────
+// ───── USER MANAGEMENT ─────
 
-app.post("/orders", async (req, res) => {
-  const { orderType, tableNo } = req.body;
+app.get("/users", async (_req, res) => {
+  const users = await listUsers();
+  res.json(users);
+});
 
-  if (!Object.values(ORDER_TYPES).includes(orderType)) {
-    return res.status(400).json({ error: "Invalid order type" });
+app.post("/users", async (req, res) => {
+  try {
+    const user = await createUser(req.body);
+    res.json(user);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/users/login", async (req, res) => {
+  try {
+    const user = await loginUser(req.body);
+    res.json(user);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/users/:id", async (req, res) => {
+  const user = await updateUser(req.params.id, req.body);
+  res.json(user);
+});
+
+app.patch("/users/:id/active", async (req, res) => {
+  const user = await setUserActive(
+    req.params.id,
+    !!req.body.isActive
+  );
+  res.json(user);
+});
+
+app.delete("/users/:id", async (req, res) => {
+  await deleteUser(req.params.id);
+  res.json({ message: "User deleted" });
+});
+
+// ───── SETTINGS MANAGEMENT ─────
+
+app.get("/settings", async (_req, res) => {
+  const list = await getAllSettings();
+  res.json(list);
+});
+
+app.get("/settings/:key", async (req, res) => {
+  const key = req.params.key as SettingKey;
+
+  if (!(key in SETTINGS_DEFAULTS)) {
+    return res.status(400).json({
+      error: "Unknown setting key",
+    });
   }
 
-  const order = await createOrder({ orderType, tableNo });
-  res.json(order);
+  const defaultValue = SETTINGS_DEFAULTS[key];
+  const value = await getSetting(key, defaultValue);
+
+  res.json(value);
+});
+
+app.patch("/settings/:key", async (req, res) => {
+  const key = req.params.key as SettingKey;
+
+  if (!(key in SETTINGS_DEFAULTS)) {
+    return res.status(400).json({
+      error: "Unknown setting key",
+    });
+  }
+
+  const updated = await updateSetting(key, req.body.value);
+  res.json(updated.value);
 });
 
 app.post("/external/orders", async (req, res) => {
@@ -116,6 +185,26 @@ app.post("/external/orders", async (req, res) => {
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
+});
+
+// ───── AUTH GUARDS (GLOBAL) ─────
+app.use(attachUser);
+app.use(requireUser());
+app.use(posLockGuard);
+// ───── AUTH GUARDS (GLOBAL) ─────
+
+
+// ───── ORDER MANAGEMENT ─────
+
+app.post("/orders", async (req, res) => {
+  const { orderType, tableNo } = req.body;
+
+  if (!Object.values(ORDER_TYPES).includes(orderType)) {
+    return res.status(400).json({ error: "Invalid order type" });
+  }
+
+  const order = await createOrder({ orderType, tableNo });
+  res.json(order);
 });
 
 app.get("/orders/:orderId/with-bill", async (req, res) => {
@@ -400,6 +489,22 @@ app.post("/menu/items", async (req, res) => {
     data: { name: name.trim(), price, session, isEnabled },
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_MENU_ITEM",
+      entityId: item.id,
+      reason: `Menu item created: ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "CREATE",
+    payload: item,
+  });
+
   res.json(item);
 });
 
@@ -416,6 +521,22 @@ app.patch("/menu/items/:id", async (req, res) => {
     },
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_MENU_ITEM",
+      entityId: item.id,
+      reason: `Menu item updated: ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "UPDATE",
+    payload: item,
+  });
+
   res.json(item);
 });
 
@@ -428,6 +549,24 @@ app.patch("/menu/items/:id/enable", async (req, res) => {
     data: { isEnabled },
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: isEnabled ? "ENABLE_MENU_ITEM" : "DISABLE_MENU_ITEM",
+      entityId: item.id,
+      reason: isEnabled
+        ? `Menu item enabled: ${item.name}`
+        : `Menu item disabled: ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: isEnabled ? "ENABLE" : "DISABLE",
+    payload: item,
+  });
+
   res.json(item);
 });
 
@@ -438,6 +577,22 @@ app.patch("/menu/items/:id/sessionOverride", async (req, res) => {
   const item = await prisma.menuItem.update({
     where: { id },
     data: { sessionOverride },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_MENU_ITEM_SESSION_OVERRIDE",
+      entityId: item.id,
+      reason: `Session override ${sessionOverride ? "enabled" : "disabled"} for ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "UPDATE_SESSION_OVERRIDE",
+    payload: item,
   });
 
   res.json(item);
@@ -489,6 +644,22 @@ app.delete("/menu/items/:id", async (req, res) => {
     },
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: "DELETE_MENU_ITEM",
+      entityId: item.id,
+      reason: `Menu item soft deleted: ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "DELETE",
+    payload: item,
+  });
+
   res.json({
     message: "Menu item disabled (soft deleted)",
     item,
@@ -503,11 +674,7 @@ app.get("/external/menu-map", async (_req, res) => {
 app.post("/external/menu-map", async (req, res) => {
   const { menuItemId, platform, externalItemIds } = req.body;
 
-  if (
-    !menuItemId ||
-    !platform ||
-    !Array.isArray(externalItemIds)
-  ) {
+  if (!menuItemId || !platform || !Array.isArray(externalItemIds)) {
     return res.status(400).json({
       error: "Invalid payload",
     });
@@ -560,7 +727,8 @@ app.post("/sessions", async (req, res) => {
 
   if (await isAutoSessionEnabled()) {
     return res.status(403).json({
-      error: "Auto session is enabled, Please disable it to create/edit manual sessions",
+      error:
+        "Auto session is enabled, Please disable it to create/edit manual sessions",
     });
   }
 
@@ -579,22 +747,14 @@ app.post("/sessions", async (req, res) => {
     });
   }
 
-  if (
-    startTime &&
-    endTime &&
-    startTime === endTime
-  ) {
+  if (startTime && endTime && startTime === endTime) {
     return res.status(400).json({
       error: "Start time and end time cannot be same",
     });
   }
 
   if (startTime && endTime) {
-    const conflict = await hasSessionConflict(
-      null,
-      startTime,
-      endTime
-    );
+    const conflict = await hasSessionConflict(null, startTime, endTime);
 
     if (conflict) {
       return res.status(400).json({
@@ -612,6 +772,22 @@ app.post("/sessions", async (req, res) => {
       },
     });
 
+    await prisma.auditLog.create({
+      data: {
+        action: "CREATE_SESSION",
+        entityId: session.id,
+        reason: `Session created: ${session.name}`,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+
+    await pushOutbox({
+      entityType: "SESSION",
+      entityId: session.id,
+      action: "CREATE",
+      payload: session,
+    });
+
     res.json(session);
   } catch (err: any) {
     if (err.code === "P2002") {
@@ -620,7 +796,6 @@ app.post("/sessions", async (req, res) => {
       });
     }
 
-    console.error("Create session failed", err);
     res.status(500).json({
       error: "Failed to create session",
     });
@@ -633,7 +808,8 @@ app.patch("/sessions/:id", async (req, res) => {
 
   if (await isAutoSessionEnabled()) {
     return res.status(403).json({
-      error: "Auto session is enabled, Please disable it to create/edit manual sessions",
+      error:
+        "Auto session is enabled, Please disable it to create/edit manual sessions",
     });
   }
 
@@ -679,11 +855,7 @@ app.patch("/sessions/:id", async (req, res) => {
   }
 
   if (startTime !== undefined && endTime !== undefined) {
-    const conflict = await hasSessionConflict(
-      id,
-      startTime,
-      endTime
-    );
+    const conflict = await hasSessionConflict(id, startTime, endTime);
 
     if (conflict) {
       return res.status(400).json({
@@ -699,6 +871,22 @@ app.patch("/sessions/:id", async (req, res) => {
       ...(startTime !== undefined && { startTime }),
       ...(endTime !== undefined && { endTime }),
     },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_SESSION",
+      entityId: session.id,
+      reason: `Session updated: ${session.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: session.id,
+    action: "UPDATE",
+    payload: session,
   });
 
   res.json(session);
@@ -726,6 +914,22 @@ app.delete("/sessions/:id", async (req, res) => {
   const deleted = await prisma.session.update({
     where: { id },
     data: { isDeleted: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "DELETE_SESSION",
+      entityId: deleted.id,
+      reason: `Session deleted: ${deleted.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: deleted.id,
+    action: "DELETE",
+    payload: deleted,
   });
 
   res.json({
@@ -767,6 +971,22 @@ app.post("/sessions/switch", async (req, res) => {
     },
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: "SWITCH_SESSION",
+      entityId: session.id,
+      reason: `Session activated: ${session.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: session.id,
+    action: "ACTIVATE",
+    payload: session,
+  });
+
   res.json(session);
 });
 
@@ -774,6 +994,22 @@ app.post("/sessions/deactivate-all", async (_req, res) => {
   const result = await prisma.session.updateMany({
     where: { isActive: true },
     data: { isActive: false },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "DEACTIVATE_ALL_SESSIONS",
+      entityId: "ALL",
+      reason: `All sessions deactivated (${result.count})`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: "ALL",
+    action: "DEACTIVATE_ALL",
+    payload: { count: result.count },
   });
 
   res.json({
@@ -1005,10 +1241,7 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
     );
   }
 
-  const deltaItems: {
-    orderItemId: string;
-    qty: number;
-  }[] = [];
+  const deltaItems: { orderItemId: string; qty: number }[] = [];
 
   for (const orderItem of order.items) {
     const alreadySentQty = sentQtyMap.get(orderItem.id) ?? 0;
@@ -1052,6 +1285,15 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
     })),
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: "SEND_TO_KITCHEN",
+      entityId: kitchen.id,
+      reason: `Kitchen ticket created for order ${orderId}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
   res.json({
     kitchenId: kitchen.id,
     ticketSeq: kitchen.seq,
@@ -1060,7 +1302,6 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
 });
 
 app.get("/kitchen/orders", async (_req, res) => {
-
   if (!(await isKitchenEnabled())) {
     return res.json([]);
   }
@@ -1084,7 +1325,6 @@ app.get("/kitchen/orders", async (_req, res) => {
 });
 
 app.patch("/kitchen/items/:id/status", async (req, res) => {
-
   if (!(await isKitchenEnabled())) {
     return res.status(403).json({
       error: "Kitchen module disabled",
@@ -1105,11 +1345,19 @@ app.patch("/kitchen/items/:id/status", async (req, res) => {
     data: { status },
   });
 
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_KITCHEN_ITEM_STATUS",
+      entityId: item.id,
+      reason: `Kitchen item status changed to ${status}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
   res.json(item);
 });
 
 app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
-
   if (!(await isKitchenEnabled())) {
     return res.status(403).json({
       error: "Kitchen module disabled",
@@ -1128,7 +1376,7 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
   }
 
   const hasPendingItems = ticket.items.some(
-    i => i.status !== "DONE" && i.status !== "CANCELLED"
+    (i) => i.status !== "DONE" && i.status !== "CANCELLED"
   );
 
   if (hasPendingItems) {
@@ -1140,6 +1388,15 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
   await prisma.kitchenTicket.update({
     where: { id: ticket.id },
     data: { status: "COMPLETED" },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "COMPLETE_KITCHEN_TICKET",
+      entityId: ticket.id,
+      reason: "Kitchen ticket completed",
+      performedByUserId: getCurrentUserId(),
+    },
   });
 
   const openTickets = await prisma.kitchenTicket.count({
@@ -1159,7 +1416,6 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
 });
 
 app.patch("/kds/items/:menuItemId", async (req, res) => {
-
   if (!(await isKitchenEnabled())) {
     return res.status(403).json({
       error: "Kitchen module disabled",
@@ -1174,7 +1430,6 @@ app.patch("/kds/items/:menuItemId", async (req, res) => {
 });
 
 app.get("/kitchen/order/:orderId/summary", async (req, res) => {
-
   if (!(await isKitchenEnabled())) {
     return res.json({
       orderId: req.params.orderId,
@@ -1211,16 +1466,13 @@ app.get("/kitchen/order/:orderId/summary", async (req, res) => {
   }
 
   const latestTicket = tickets[tickets.length - 1];
-
-  const allItems = tickets.flatMap(t => t.items);
+  const allItems = tickets.flatMap((t) => t.items);
 
   const pendingItems = allItems.filter(
-    i => i.status === "PENDING" || i.status === "PREPARING"
+    (i) => i.status === "PENDING" || i.status === "PREPARING"
   ).length;
 
-  const doneItems = allItems.filter(
-    i => i.status === "DONE"
-  ).length;
+  const doneItems = allItems.filter((i) => i.status === "DONE").length;
 
   const hasPending = pendingItems > 0;
 
@@ -1236,7 +1488,6 @@ app.get("/kitchen/order/:orderId/summary", async (req, res) => {
 });
 
 app.post("/kitchen/order/:orderId/notify-captain", async (req, res) => {
-
   if (!(await isKitchenEnabled())) {
     return res.status(403).json({
       error: "Kitchen module disabled",
@@ -1267,6 +1518,15 @@ app.post("/kitchen/order/:orderId/notify-captain", async (req, res) => {
   await prisma.kitchenTicket.update({
     where: { id: ticket.id },
     data: { isCapNotified: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "NOTIFY_CAPTAIN",
+      entityId: ticket.id,
+      reason: "Captain notified from kitchen",
+      performedByUserId: getCurrentUserId(),
+    },
   });
 
   res.json({
@@ -1311,6 +1571,7 @@ app.post("/kitchen/complete-all", async (_req, res) => {
         action: "FORCE_COMPLETE_KITCHEN_TICKET",
         entityId: ticket.id,
         reason: "Manual bulk completion",
+        performedByUserId: getCurrentUserId(),
       },
     });
   }
@@ -1661,41 +1922,6 @@ app.get("/reports/payments", async (req, res) => {
     },
     data,
   });
-});
-
-// ───── SETTINGS MANAGEMENT ─────
-
-app.get("/settings", async (_req, res) => {
-  const list = await getAllSettings();
-  res.json(list);
-});
-
-app.get("/settings/:key", async (req, res) => {
-  const key = req.params.key as SettingKey;
-
-  if (!(key in SETTINGS_DEFAULTS)) {
-    return res.status(400).json({
-      error: "Unknown setting key",
-    });
-  }
-
-  const defaultValue = SETTINGS_DEFAULTS[key];
-  const value = await getSetting(key, defaultValue);
-
-  res.json(value);
-});
-
-app.patch("/settings/:key", async (req, res) => {
-  const key = req.params.key as SettingKey;
-
-  if (!(key in SETTINGS_DEFAULTS)) {
-    return res.status(400).json({
-      error: "Unknown setting key",
-    });
-  }
-
-  const updated = await updateSetting(key, req.body.value);
-  res.json(updated.value);
 });
 
 ///////////////////////////////////////////////////////////////

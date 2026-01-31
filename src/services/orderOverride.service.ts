@@ -1,6 +1,7 @@
 import { prisma } from "../db/prisma";
 import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
 export async function overrideCompleteOrder(
   orderId: string,
@@ -23,6 +24,7 @@ export async function overrideCompleteOrder(
       action: "OVERRIDE_COMPLETE",
       entityId: orderId,
       reason,
+      performedByUserId: getCurrentUserId(),
     },
   });
 
