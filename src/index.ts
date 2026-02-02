@@ -187,12 +187,23 @@ app.post("/external/orders", async (req, res) => {
   }
 });
 
+// ───── RECIEPT MANAGEMENT ─────
+
+app.get("/billing/:billId/receipt", async (req, res) => {
+  await generateBillingReceipt(req.params.billId, res);
+});
+
+app.get("/order/:orderId/receipt", async (req, res) => {
+  await generateOrderReceipt(req.params.orderId, res);
+});
+
 // ───── AUTH GUARDS (GLOBAL) ─────
+
 app.use(attachUser);
 app.use(requireUser());
 app.use(posLockGuard);
-// ───── AUTH GUARDS (GLOBAL) ─────
 
+// ───── AUTH GUARDS (GLOBAL) ─────
 
 // ───── ORDER MANAGEMENT ─────
 
@@ -425,10 +436,6 @@ app.get("/orders/today", async (_req, res) => {
   res.json(result);
 });
 
-app.get("/order/:orderId/receipt", async (req, res) => {
-  await generateOrderReceipt(req.params.orderId, res);
-});
-
 // ───── BILL MANAGEMENT ─────
 
 app.post("/orders/:orderId/bill", async (req, res) => {
@@ -470,10 +477,6 @@ app.post("/bills/:billId/cancel", async (req, res) => {
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
-});
-
-app.get("/billing/:billId/receipt", async (req, res) => {
-  await generateBillingReceipt(req.params.billId, res);
 });
 
 // ───── MENU MANAGEMENT ─────
@@ -1205,10 +1208,7 @@ app.patch("/tables/:id/status", async (req, res) => {
 
 app.post("/kitchen/send/:orderId", async (req, res) => {
   if (!(await isKitchenEnabled())) {
-    return res.json({
-      skipped: true,
-      reason: "Kitchen disabled",
-    });
+    return res.json({ skipped: true });
   }
 
   const { orderId } = req.params;
@@ -1223,17 +1223,11 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
   }
 
   const previousKitchenItems = await prisma.kitchenItem.findMany({
-    where: {
-      kitchen: { orderId },
-    },
-    select: {
-      orderItemId: true,
-      qty: true,
-    },
+    where: { kitchen: { orderId } },
+    select: { orderItemId: true, qty: true },
   });
 
   const sentQtyMap = new Map<string, number>();
-
   for (const item of previousKitchenItems) {
     sentQtyMap.set(
       item.orderItemId,
@@ -1244,22 +1238,19 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
   const deltaItems: { orderItemId: string; qty: number }[] = [];
 
   for (const orderItem of order.items) {
-    const alreadySentQty = sentQtyMap.get(orderItem.id) ?? 0;
-    const deltaQty = orderItem.qty - alreadySentQty;
+    const alreadySent = sentQtyMap.get(orderItem.id) ?? 0;
+    const delta = orderItem.qty - alreadySent;
 
-    if (deltaQty > 0) {
+    if (delta > 0) {
       deltaItems.push({
         orderItemId: orderItem.id,
-        qty: deltaQty,
+        qty: delta,
       });
     }
   }
 
   if (deltaItems.length === 0) {
-    return res.json({
-      skipped: true,
-      reason: "No new items to send to kitchen",
-    });
+    return res.json({ skipped: true });
   }
 
   const lastTicket = await prisma.kitchenTicket.findFirst({
@@ -1267,7 +1258,7 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
     orderBy: { seq: "desc" },
   });
 
-  const kitchen = await prisma.kitchenTicket.create({
+  const ticket = await prisma.kitchenTicket.create({
     data: {
       orderId,
       seq: (lastTicket?.seq ?? 0) + 1,
@@ -1277,28 +1268,20 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
   });
 
   await prisma.kitchenItem.createMany({
-    data: deltaItems.map((item) => ({
-      kitchenId: kitchen.id,
-      orderItemId: item.orderItemId,
-      qty: item.qty,
+    data: deltaItems.map((i) => ({
+      kitchenId: ticket.id,
+      orderItemId: i.orderItemId,
+      qty: i.qty,
       status: "PENDING",
     })),
   });
 
-  await prisma.auditLog.create({
-    data: {
-      action: "SEND_TO_KITCHEN",
-      entityId: kitchen.id,
-      reason: `Kitchen ticket created for order ${orderId}`,
-      performedByUserId: getCurrentUserId(),
-    },
+  await prisma.order.update({
+    where: { id: orderId },
+    data: { status: "CREATED" },
   });
 
-  res.json({
-    kitchenId: kitchen.id,
-    ticketSeq: kitchen.seq,
-    addedItems: deltaItems.length,
-  });
+  res.json({ ticketId: ticket.id });
 });
 
 app.get("/kitchen/orders", async (_req, res) => {
@@ -1359,9 +1342,7 @@ app.patch("/kitchen/items/:id/status", async (req, res) => {
 
 app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
   if (!(await isKitchenEnabled())) {
-    return res.status(403).json({
-      error: "Kitchen module disabled",
-    });
+    return res.status(403).json({ error: "Kitchen module disabled" });
   }
 
   const { ticketId } = req.params;
@@ -1375,27 +1356,18 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
     return res.status(404).json({ error: "Ticket not found" });
   }
 
-  const hasPendingItems = ticket.items.some(
-    (i) => i.status !== "DONE" && i.status !== "CANCELLED"
+  const hasPending = ticket.items.some(
+    i => i.status !== "DONE" && i.status !== "CANCELLED"
   );
 
-  if (hasPendingItems) {
-    return res.status(400).json({
-      error: "Items still pending in this ticket",
-    });
+  if (hasPending) {
+    return res.status(400).json({ error: "Items still pending" });
   }
 
   await prisma.kitchenTicket.update({
     where: { id: ticket.id },
-    data: { status: "COMPLETED" },
-  });
-
-  await prisma.auditLog.create({
     data: {
-      action: "COMPLETE_KITCHEN_TICKET",
-      entityId: ticket.id,
-      reason: "Kitchen ticket completed",
-      performedByUserId: getCurrentUserId(),
+      status: "COMPLETED",
     },
   });
 
@@ -1406,12 +1378,14 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
     },
   });
 
-  const orderStatus = openTickets === 0 ? "READY" : "CREATED";
+  await prisma.order.update({
+    where: { id: ticket.orderId },
+    data: { status: openTickets === 0 ? "READY" : "CREATED" },
+  });
 
   res.json({
     ticketId: ticket.id,
     orderId: ticket.orderId,
-    orderStatus,
   });
 });
 
@@ -1465,25 +1439,31 @@ app.get("/kitchen/order/:orderId/summary", async (req, res) => {
     });
   }
 
-  const latestTicket = tickets[tickets.length - 1];
-  const allItems = tickets.flatMap((t) => t.items);
+  const activeTickets = tickets.filter(
+    t => t.status !== "COMPLETED"
+  );
 
-  const pendingItems = allItems.filter(
-    (i) => i.status === "PENDING" || i.status === "PREPARING"
+  const activeItems = activeTickets.flatMap(t => t.items);
+
+  const pendingItems = activeItems.filter(
+    i => i.status === "PENDING" || i.status === "PREPARING"
   ).length;
 
-  const doneItems = allItems.filter((i) => i.status === "DONE").length;
+  const doneItems = activeItems.filter(
+    i => i.status === "DONE"
+  ).length;
 
-  const hasPending = pendingItems > 0;
+  const activeTicket =
+    activeTickets[activeTickets.length - 1] ?? null;
 
   res.json({
     orderId,
     hasTicket: true,
-    totalItems: allItems.length,
+    totalItems: activeItems.length,
     doneItems,
     pendingItems,
-    isReady: !hasPending,
-    isCapNotified: latestTicket.isCapNotified,
+    isReady: pendingItems === 0,
+    isCapNotified: activeTicket?.isCapNotified ?? false,
   });
 });
 
@@ -1544,35 +1524,40 @@ app.post("/kitchen/complete-all", async (_req, res) => {
   }
 
   const tickets = await prisma.kitchenTicket.findMany({
-    where: {
-      status: "OPEN",
-    },
-    include: {
-      items: true,
-    },
+    where: { status: "OPEN" },
   });
 
   for (const ticket of tickets) {
-    await prisma.kitchenItem.updateMany({
-      where: {
-        kitchenId: ticket.id,
-        status: { notIn: ["DONE", "CANCELLED"] },
-      },
-      data: { status: "DONE" },
-    });
+    await prisma.$transaction(async (tx) => {
+      await tx.kitchenItem.updateMany({
+        where: {
+          kitchenId: ticket.id,
+          status: { notIn: ["DONE", "CANCELLED"] },
+        },
+        data: { status: "DONE" },
+      });
 
-    await prisma.kitchenTicket.update({
-      where: { id: ticket.id },
-      data: { status: "COMPLETED" },
-    });
+      await tx.kitchenTicket.update({
+        where: { id: ticket.id },
+        data: {
+          status: "COMPLETED",
+          isCapNotified: true,
+        },
+      });
 
-    await prisma.auditLog.create({
-      data: {
-        action: "FORCE_COMPLETE_KITCHEN_TICKET",
-        entityId: ticket.id,
-        reason: "Manual bulk completion",
-        performedByUserId: getCurrentUserId(),
-      },
+      await tx.order.update({
+        where: { id: ticket.orderId },
+        data: { status: "READY" },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          action: "FORCE_COMPLETE_KITCHEN_TICKET",
+          entityId: ticket.id,
+          reason: "Manual bulk completion",
+          performedByUserId: getCurrentUserId(),
+        },
+      });
     });
   }
 
