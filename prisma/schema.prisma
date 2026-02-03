@@ -8,40 +8,40 @@ datasource db {
 }
 
 model User {
-  id        String   @id @default(uuid())
-  name      String
-  password  String
-  role      String   // cashier_manager | owner | captain | kitchenUser
+  id       String @id @default(uuid())
+  name     String
+  password String
+  role     String // cashier_manager | owner | captain | kitchenUser
 
-  isActive  Boolean  @default(true)
-  isDeleted Boolean  @default(false)
+  isActive  Boolean @default(true)
+  isDeleted Boolean @default(false)
 
-  createdAt DateTime @default(now())
+  createdAt DateTime   @default(now())
   auditLogs AuditLog[]
 }
 
 model Session {
   id        String   @id @default(uuid())
   name      String   @unique
-  startTime String @default("00:00")
-  endTime   String @default("00:00")
+  startTime String   @default("00:00")
+  endTime   String   @default("00:00")
   isDeleted Boolean  @default(false)
   isActive  Boolean  @default(false)
   createdAt DateTime @default(now())
 }
 
 model MenuItem {
-  id        String   @id @default(uuid())
-  name      String
-  price     Int
-  isEnabled Boolean  @default(true)
-  isActive  Boolean  @default(true)
-  sessionOverride  Boolean  @default(false)
-  session   String // session name
-  createdAt DateTime @default(now())
+  id              String   @id @default(uuid())
+  name            String
+  price           Int
+  isEnabled       Boolean  @default(true)
+  isActive        Boolean  @default(true)
+  sessionOverride Boolean  @default(false)
+  session         String // session name
+  createdAt       DateTime @default(now())
 
   externalMaps ExternalMenuMap[]
-  orderItems OrderItem[]
+  orderItems   OrderItem[]
 }
 
 model Order {
@@ -52,13 +52,13 @@ model Order {
   session   String   @default("UNKNOWN")
   createdAt DateTime @default(now())
 
-  source                  OrderSource @default(POS)
-  externalOrderId           String?
-  isDeliveryOrderCompleted  Boolean     @default(false)
+  source                   OrderSource @default(POS)
+  externalOrderId          String?
+  isDeliveryOrderCompleted Boolean     @default(false)
 
-  items OrderItem[]
-  bills Bill[]
-
+  items          OrderItem[]
+  bills          Bill[]
+  refunds        Refund[]
   kitchenTickets KitchenTicket[]
 
   @@unique([source, externalOrderId])
@@ -86,19 +86,20 @@ model OrderItem {
 }
 
 model Bill {
-  id        String   @id @default(uuid())
-  orderId   String
-  
-  subtotal  Int      // sum(qty * price)
-  gstRate   Int      // percentage (eg: 5, 12, 18)
-  gstAmount Int     // calculated & stored
-  total     Int      // subtotal + gstAmount
+  id      String @id @default(uuid())
+  orderId String
+
+  subtotal  Int // sum(qty * price)
+  gstRate   Int // percentage (eg: 5, 12, 18)
+  gstAmount Int // calculated & stored
+  total     Int // subtotal + gstAmount
 
   status    String // UNPAID | PAID | CANCELLED
   createdAt DateTime @default(now())
 
   order    Order     @relation(fields: [orderId], references: [id])
   payments Payment[]
+  refunds  Refund[]
 
   @@index([orderId])
 }
@@ -113,15 +114,35 @@ model Payment {
   bill Bill @relation(fields: [billId], references: [id])
 }
 
+model Refund {
+  id String @id @default(uuid())
+
+  orderId   String
+  billId    String?
+  paymentId String?
+
+  amount Int
+  mode   String
+  reason String
+
+  createdAt DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id])
+  bill  Bill? @relation(fields: [billId], references: [id])
+
+  @@index([orderId])
+  @@index([billId])
+}
+
 model DayClose {
-  id         String   @id @default(uuid())
-  date       DateTime @unique
-  totalSales Int
-  cashTotal  Int
-  upiTotal   Int
-  cardTotal  Int
-  refundTotal  Int
-  createdAt  DateTime @default(now())
+  id          String   @id @default(uuid())
+  date        DateTime @unique
+  totalSales  Int
+  cashTotal   Int
+  upiTotal    Int
+  cardTotal   Int
+  refundTotal Int
+  createdAt   DateTime @default(now())
 }
 
 model SyncOutbox {
@@ -147,12 +168,12 @@ model Table {
 }
 
 model KitchenTicket {
-  id        String   @id @default(uuid())
-  orderId   String
-  seq       Int
-  status    String // OPEN | IN_PROGRESS | COMPLETED
+  id            String   @id @default(uuid())
+  orderId       String
+  seq           Int
+  status        String // OPEN | IN_PROGRESS | COMPLETED
   isCapNotified Boolean  @default(false)
-  createdAt DateTime @default(now())
+  createdAt     DateTime @default(now())
 
   order Order         @relation(fields: [orderId], references: [id])
   items KitchenItem[]
@@ -177,15 +198,15 @@ model Setting {
 }
 
 model ExternalMenuMap {
-  id              String   @id @default(uuid())
+  id String @id @default(uuid())
 
-  menuItemId      String
-  platform        ExternalPlatform
-  externalItemId  String
+  menuItemId     String
+  platform       ExternalPlatform
+  externalItemId String
 
-  menuItem        MenuItem @relation(fields: [menuItemId], references: [id])
+  menuItem MenuItem @relation(fields: [menuItemId], references: [id])
 
-  createdAt       DateTime @default(now())
+  createdAt DateTime @default(now())
 
   @@unique([platform, externalItemId])
   @@index([menuItemId])
@@ -197,13 +218,13 @@ enum ExternalPlatform {
 }
 
 model AuditLog {
-  id        String   @id @default(uuid())
-  action    String // OVERRIDE_COMPLETE, CANCEL_ORDER, PRICE_OVERRIDE
-  entityId  String // orderId, etc.
-  reason    String?
-  createdAt DateTime @default(now())
+  id                String   @id @default(uuid())
+  action            String // OVERRIDE_COMPLETE, CANCEL_ORDER, PRICE_OVERRIDE
+  entityId          String // orderId, etc.
+  reason            String?
+  createdAt         DateTime @default(now())
   performedByUserId String?
-  performedByUser   User?     @relation(fields: [performedByUserId], references: [id])
+  performedByUser   User?    @relation(fields: [performedByUserId], references: [id])
 
   @@index([performedByUserId])
 }

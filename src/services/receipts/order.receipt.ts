@@ -43,6 +43,13 @@ export async function generateOrderReceipt(
     return;
   }
 
+  if (order.status !== "COMPLETED") {
+    res.status(400).json({
+      error: "Receipt can be generated only for completed orders",
+    });
+    return;
+  }
+
   // 🔐 Always load via settings system
   const rawReceipt = await getSetting<
     Partial<ReceiptConfig>

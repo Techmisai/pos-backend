@@ -36,6 +36,7 @@ import { attachUser } from "./middlewares/userContext.middleware";
 import { requireUser } from "./guards/requireUser";
 import { getCurrentUserId } from "./middlewares/requestContext.middleware";
 import { pushOutbox } from "./sync/outbox";
+import { getOrderHistoryForRefunds, refundOrder } from "./services/refund.service";
 
 const app = express();
 const PORT = 3000;
@@ -630,6 +631,7 @@ app.get("/menu/items", async (_req, res) => {
 
 app.get("/menu/items/all", async (_req, res) => {
   const items = await prisma.menuItem.findMany({
+    where: { isActive: true },
     orderBy: { name: "asc" },
   });
 
@@ -710,6 +712,7 @@ app.get("/sessions/current", async (_req, res) => {
 
 app.get("/sessions/all", async (_req, res) => {
   const sessions = await prisma.session.findMany({
+    where: { isDeleted: false },
     orderBy: { createdAt: "asc" },
   });
 
@@ -1566,6 +1569,74 @@ app.post("/kitchen/complete-all", async (_req, res) => {
   });
 });
 
+// ───── REFUND MANAGEMENT ─────
+
+app.post("/orders/:orderId/refund", async (req, res) => {
+  try {
+    const refund = await refundOrder({
+      orderId: req.params.orderId,
+      billId: req.body.billId,
+      amount: req.body.amount,
+      mode: req.body.mode,
+      reason: req.body.reason,
+    });
+
+    res.json(refund);
+  } catch (e: any) {
+    res.status(400).json({
+      error: e.message ?? "Refund failed",
+    });
+  }
+});
+
+app.get("/orders/:orderId/refunds", async (req, res) => {
+  try {
+    const refunds = await prisma.refund.findMany({
+      where: {
+        orderId: req.params.orderId,
+      },
+      orderBy: {
+        createdAt: "asc",
+      },
+    });
+
+    res.json(refunds);
+  } catch (e: any) {
+    res.status(400).json({
+      error: e.message ?? "Failed to fetch refunds",
+    });
+  }
+});
+
+app.get("/refunds/history", async (req, res) => {
+  try {
+    const days =
+      req.query.days && Number(req.query.days) > 0
+        ? Number(req.query.days)
+        : 30;
+
+    const page =
+      req.query.page && Number(req.query.page) > 0
+        ? Number(req.query.page)
+        : 1;
+
+    const limit =
+      req.query.limit && Number(req.query.limit) > 0
+        ? Number(req.query.limit)
+        : 20;
+
+    const result = await getOrderHistoryForRefunds({
+      days,
+      page,
+      limit,
+    });
+
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
 // ───── DASHBOARD MANAGEMENT ─────
 
 app.post("/day-close", async (_req, res) => {
@@ -1895,6 +1966,88 @@ app.get("/reports/payments", async (req, res) => {
       },
     }),
   ]);
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+app.get("/reports/refunds", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const where = {
+    createdAt: { gte: start, lt: end },
+  };
+
+  const [refunds, total] = await prisma.$transaction([
+    prisma.refund.findMany({
+      where,
+      skip,
+      take: pageSize,
+      orderBy: { createdAt: "asc" },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderType: true,
+            status: true,
+            tableNo: true,
+            session: true,
+            createdAt: true,
+          },
+        },
+        bill: {
+          select: {
+            id: true,
+            total: true,
+            status: true,
+            createdAt: true,
+          },
+        },
+      },
+    }),
+
+    prisma.refund.count({ where }),
+  ]);
+
+  const data = refunds.map(r => ({
+    refundId: r.id,
+    amount: r.amount,
+    mode: r.mode,
+    reason: r.reason,
+    createdAt: r.createdAt,
+
+    order: r.order,
+
+    bill: r.bill
+      ? {
+          billId: r.bill.id,
+          billTotal: r.bill.total,
+          billStatus: r.bill.status,
+          billCreatedAt: r.bill.createdAt,
+        }
+      : null,
+  }));
 
   res.json({
     meta: {
