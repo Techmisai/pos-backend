@@ -7,18 +7,11 @@ import {
   Bill,
   Payment,
 } from "@prisma/client";
+import {
+  getSetting,
+  ReceiptSetting,
+} from "../settings.service";
 import { SETTINGS_DEFAULTS } from "../settings.default";
-import { getSetting } from "../settings.service";
-
-/* ───────── TYPES ───────── */
-
-type ReceiptConfig = {
-  restaurantName: string;
-  gstin?: string;
-  header?: string;
-  footer?: string;
-  showGstBreakup: boolean;
-};
 
 /* ───────── CONTROLLER ───────── */
 
@@ -50,13 +43,10 @@ export async function generateOrderReceipt(
     return;
   }
 
-  // 🔐 Always load via settings system
-  const rawReceipt = await getSetting<
-    Partial<ReceiptConfig>
-  >("receipt", SETTINGS_DEFAULTS.receipt);
-
-  // 🛡 Normalize (VERY IMPORTANT)
-  const receipt = normalizeReceipt(rawReceipt);
+  const receipt = await getSetting<ReceiptSetting>(
+    "receipt",
+    SETTINGS_DEFAULTS.receipt
+  );
 
   const text = buildOrderInvoiceText(order, receipt);
 
@@ -67,32 +57,12 @@ export async function generateOrderReceipt(
 
 /* ───────── HELPERS ───────── */
 
-function center(
-  text?: string,
-  width: number = 32
-): string {
-  const safe = text ?? "";
+function center(text: string, width = 32): string {
   const padding = Math.max(
     0,
-    (width - safe.length) / 2
+    Math.floor((width - text.length) / 2)
   );
-  return " ".repeat(Math.floor(padding)) + safe;
-}
-
-function normalizeReceipt(
-  receipt: Partial<ReceiptConfig>
-): ReceiptConfig {
-  return {
-    restaurantName:
-      receipt.restaurantName || "Hotel",
-    gstin: receipt.gstin,
-    header: receipt.header,
-    footer:
-      receipt.footer ||
-      "This is a computer generated invoice",
-    showGstBreakup:
-      receipt.showGstBreakup ?? true,
-  };
+  return " ".repeat(padding) + text;
 }
 
 /* ───────── BUILDER ───────── */
@@ -102,7 +72,7 @@ export function buildOrderInvoiceText(
     items: (OrderItem & { menuItem: MenuItem })[];
     bills: (Bill & { payments: Payment[] })[];
   },
-  receipt: ReceiptConfig
+  receipt: ReceiptSetting
 ) {
   const money = (v: number) => `₹${v.toFixed(2)}`;
   const bill = order.bills[0] ?? null;
@@ -110,9 +80,14 @@ export function buildOrderInvoiceText(
   const lines: string[] = [];
 
   /* ───── HEADER ───── */
-  if (receipt.header) lines.push(center(`${receipt.header} ${receipt.restaurantName}`));
-  // lines.push(center(receipt.restaurantName));
-  if (receipt.gstin) lines.push(center(`GSTIN: ${receipt.gstin}`));
+  if (receipt.header) {
+    lines.push(
+      center(`${receipt.header} ${receipt.restaurantName}`)
+    );
+  }
+  if (receipt.gstin) {
+    lines.push(center(`GSTIN: ${receipt.gstin}`));
+  }
 
   lines.push("--------------------------------");
   lines.push(center("ORDER INVOICE"));
@@ -131,7 +106,7 @@ export function buildOrderInvoiceText(
   /* ───── ITEMS ───── */
   let subtotal = 0;
 
-  order.items.forEach(i => {
+  order.items.forEach((i) => {
     const total = i.qty * i.price;
     subtotal += total;
 
@@ -168,15 +143,16 @@ export function buildOrderInvoiceText(
   /* ───── PAYMENTS ───── */
   if (bill?.payments.length) {
     lines.push("--------------------------------");
-    bill.payments.forEach(p => {
-      lines.push(
-        `${p.mode}: ${money(p.amount)}`
-      );
+    bill.payments.forEach((p) => {
+      lines.push(`${p.mode}: ${money(p.amount)}`);
     });
   }
 
   lines.push("--------------------------------");
-  lines.push(center(receipt.footer));
+
+  if (receipt.footer) {
+    lines.push(center(receipt.footer));
+  }
 
   lines.push("\n\n");
   return lines.join("\n");

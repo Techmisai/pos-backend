@@ -37,6 +37,7 @@ import { requireUser } from "./guards/requireUser";
 import { getCurrentUserId } from "./middlewares/requestContext.middleware";
 import { pushOutbox } from "./sync/outbox";
 import { getOrderHistoryForRefunds, refundOrder } from "./services/refund.service";
+import { normalizeSetting } from "./utils/normalizeSetting";
 
 const app = express();
 const PORT = 3000;
@@ -143,7 +144,13 @@ app.delete("/users/:id", async (req, res) => {
 
 app.get("/settings", async (_req, res) => {
   const list = await getAllSettings();
-  res.json(list);
+
+  const normalized = list.map((s) => ({
+    key: s.key,
+    value: normalizeSetting(s.key as SettingKey, s.value),
+  }));
+
+  res.json(normalized);
 });
 
 app.get("/settings/:key", async (req, res) => {
@@ -165,12 +172,12 @@ app.patch("/settings/:key", async (req, res) => {
   const key = req.params.key as SettingKey;
 
   if (!(key in SETTINGS_DEFAULTS)) {
-    return res.status(400).json({
-      error: "Unknown setting key",
-    });
+    return res.status(400).json({ error: "Unknown setting key" });
   }
 
-  const updated = await updateSetting(key, req.body.value);
+  const normalized = normalizeSetting(key, req.body.value);
+
+  const updated = await updateSetting(key, normalized ?? SETTINGS_DEFAULTS[key]);
   res.json(updated.value);
 });
 
@@ -1343,6 +1350,55 @@ app.patch("/kitchen/items/:id/status", async (req, res) => {
   res.json(item);
 });
 
+// app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
+//   if (!(await isKitchenEnabled())) {
+//     return res.status(403).json({ error: "Kitchen module disabled" });
+//   }
+
+//   const { ticketId } = req.params;
+
+//   const ticket = await prisma.kitchenTicket.findUnique({
+//     where: { id: ticketId },
+//     include: { items: true },
+//   });
+
+//   if (!ticket) {
+//     return res.status(404).json({ error: "Ticket not found" });
+//   }
+
+//   const hasPending = ticket.items.some(
+//     i => i.status !== "DONE" && i.status !== "CANCELLED"
+//   );
+
+//   if (hasPending) {
+//     return res.status(400).json({ error: "Items still pending" });
+//   }
+
+//   await prisma.kitchenTicket.update({
+//     where: { id: ticket.id },
+//     data: {
+//       status: "COMPLETED",
+//     },
+//   });
+
+//   const openTickets = await prisma.kitchenTicket.count({
+//     where: {
+//       orderId: ticket.orderId,
+//       status: { not: "COMPLETED" },
+//     },
+//   });
+
+//   await prisma.order.update({
+//     where: { id: ticket.orderId },
+//     data: { status: openTickets === 0 ? "READY" : "CREATED" },
+//   });
+
+//   res.json({
+//     ticketId: ticket.id,
+//     orderId: ticket.orderId,
+//   });
+// });
+
 app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
   if (!(await isKitchenEnabled())) {
     return res.status(403).json({ error: "Kitchen module disabled" });
@@ -1359,13 +1415,15 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
     return res.status(404).json({ error: "Ticket not found" });
   }
 
-  const hasPending = ticket.items.some(
-    i => i.status !== "DONE" && i.status !== "CANCELLED"
-  );
-
-  if (hasPending) {
-    return res.status(400).json({ error: "Items still pending" });
-  }
+  await prisma.kitchenItem.updateMany({
+    where: {
+      kitchenId: ticket.id,
+      status: { notIn: ["DONE", "CANCELLED"] },
+    },
+    data: {
+      status: "DONE",
+    },
+  });
 
   await prisma.kitchenTicket.update({
     where: { id: ticket.id },
@@ -1383,12 +1441,15 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
 
   await prisma.order.update({
     where: { id: ticket.orderId },
-    data: { status: openTickets === 0 ? "READY" : "CREATED" },
+    data: {
+      status: openTickets === 0 ? "READY" : "CREATED",
+    },
   });
 
   res.json({
     ticketId: ticket.id,
     orderId: ticket.orderId,
+    forced: true,
   });
 });
 
@@ -1673,11 +1734,20 @@ app.get("/dashboard/summary", async (_req, res) => {
   });
 
   payments.forEach(p => {
-    if (p.amount < 0) salesSummary.refund += Math.abs(p.amount);
-    if (p.mode === "CASH") salesSummary.cash += p.amount;
-    if (p.mode === "UPI") salesSummary.upi += p.amount;
-    if (p.mode === "CARD") salesSummary.card += p.amount;
+    if (p.amount > 0) {
+      if (p.mode === "CASH") salesSummary.cash += p.amount;
+      if (p.mode === "UPI") salesSummary.upi += p.amount;
+      if (p.mode === "CARD") salesSummary.card += p.amount;
+    }
   });
+
+  const refundsAgg = await prisma.refund.aggregate({
+    where: { createdAt: { gte: todayStart } },
+    _sum: { amount: true },
+  });
+
+  salesSummary.refund = refundsAgg._sum.amount ?? 0;
+  salesSummary.net -= salesSummary.refund;
 
   const lastDayClose = await prisma.dayClose.findFirst({
     orderBy: { date: "desc" },
@@ -1726,6 +1796,22 @@ app.get("/reports/sales", async (req, res) => {
     { gross: 0, refund: 0, net: 0, cash: 0, upi: 0, card: 0 }
   );
 
+  const refundWhere: any = {};
+  if (from && to) {
+    refundWhere.createdAt = {
+      gte: new Date(from),
+      lte: new Date(to),
+    };
+  }
+
+  const refundsAgg = await prisma.refund.aggregate({
+    where: refundWhere,
+    _sum: { amount: true },
+  });
+
+  summary.refund = refundsAgg._sum.amount ?? 0;
+  summary.net -= summary.refund;
+
   res.json(summary);
 });
 
@@ -1754,24 +1840,49 @@ app.get("/reports/orders", async (req, res) => {
   const { start, end } = getMonthRange(year, month);
   const skip = (page - 1) * pageSize;
 
-  const where = {
+  const whereOrders = {
     createdAt: { gte: start, lt: end },
   };
 
-  const [data, total] = await prisma.$transaction([
+  const [orders, totalOrders] = await prisma.$transaction([
     prisma.order.findMany({
-      where,
+      where: whereOrders,
       orderBy: { createdAt: "asc" },
       skip,
       take: pageSize,
       include: {
         items: true,
-        bills: true,
+        bills: {
+          where: { status: "PAID" },
+        },
       },
     }),
 
-    prisma.order.count({ where }),
+    prisma.order.count({ where: whereOrders }),
   ]);
+
+  const data = orders.map((order) => {
+    const paidBill = order.bills[0] ?? null;
+
+    return {
+      ...order,
+      subtotal: paidBill?.subtotal ?? 0,
+      gstAmount: paidBill?.gstAmount ?? 0,
+      totalAmount: paidBill?.total ?? 0,
+    };
+  });
+
+  const billSummary = await prisma.bill.aggregate({
+    _sum: {
+      subtotal: true,
+      gstAmount: true,
+      total: true,
+    },
+    where: {
+      status: "PAID",
+      createdAt: { gte: start, lt: end },
+    },
+  });
 
   res.json({
     meta: {
@@ -1779,8 +1890,13 @@ app.get("/reports/orders", async (req, res) => {
       month,
       page,
       pageSize,
-      total,
-      totalPages: Math.ceil(total / pageSize),
+      totalOrders,
+      totalPages: Math.ceil(totalOrders / pageSize),
+    },
+    summary: {
+      subtotal: billSummary._sum.subtotal ?? 0,
+      gstAmount: billSummary._sum.gstAmount ?? 0,
+      totalSales: billSummary._sum.total ?? 0,
     },
     data,
   });
@@ -2067,6 +2183,16 @@ app.get("/reports/refunds", async (req, res) => {
 app.listen(PORT, () => {
   console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);
 });
+
+async function runJobsOnStartup() {
+  await runSyncOnce().catch(console.error);
+  await pollExternalOrders().catch(() => {});
+  await autoSwitchSession().catch(() => {});
+  await autoCancelStaleOrders().catch(() => {});
+  await autoCancelStaleKitchenTickets().catch(() => {});
+}
+
+runJobsOnStartup();
 
 setInterval(() => {
   runSyncOnce().catch(console.error);

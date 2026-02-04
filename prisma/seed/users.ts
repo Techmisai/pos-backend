@@ -13,7 +13,7 @@ export async function seedUsers() {
   });
 
   if (existing) {
-    console.log("ℹ️ Cashier user already exists, skipping seed");
+    console.log("ℹ️  Cashier user already exists, skipping seed");
     return;
   }
 

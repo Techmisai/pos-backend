@@ -24,20 +24,3 @@ export function applyGst(
     total: subTotal + gst,
   };
 }
-
-export function parseGstSetting(
-  value: any
-): GstSetting {
-  return {
-    enabled: value?.enabled === true,
-    rate:
-      typeof value?.percentage === "number"
-        ? value.percentage
-        : 0,
-    rounding:
-      value?.rounding === "FLOOR" || value?.rounding === "CEIL"
-        ? value.rounding
-        : "ROUND",
-    priceIncludesTax: value?.priceIncludesTax === true,
-  };
-}

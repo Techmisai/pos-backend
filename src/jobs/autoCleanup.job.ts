@@ -1,18 +1,24 @@
 import { prisma } from "../db/prisma";
-import { pushOutbox } from "../sync/outbox";
 import { getSetting } from "../services/settings.service";
-import { ORDER_STATUS } from "../constants";
-import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { cancelOrder } from "../services/cancel.service";
+import { pushOutbox } from "../sync/outbox";
 
-const HOURS_12 = 12 * 60 * 60 * 1000;
+const SYSTEM_USER_ID: string | null = null;
+const DEFAULT_AFTER_HOURS = 48;
 
 export async function autoCancelStaleOrders() {
-  const cfg = await getSetting("autoCancel", { afterHours: 48 });
 
-  if (!cfg.afterHours || cfg.afterHours <= 0) return;
+  const raw = await getSetting("autoCancel", {
+    afterHours: DEFAULT_AFTER_HOURS,
+  });
+
+  const afterHours =
+    typeof raw?.afterHours === "number" && raw.afterHours > 0
+      ? raw.afterHours
+      : DEFAULT_AFTER_HOURS;
 
   const cutoff = new Date(
-    Date.now() - cfg.afterHours * 60 * 60 * 1000
+    Date.now() - afterHours * 60 * 60 * 1000
   );
 
   const orders = await prisma.order.findMany({
@@ -20,114 +26,101 @@ export async function autoCancelStaleOrders() {
       createdAt: { lt: cutoff },
       status: { notIn: ["COMPLETED", "CANCELLED"] },
     },
-    include: {
-      bills: true,
-    },
+    select: { id: true },
   });
 
+  if (orders.length === 0) {
+    return;
+  }
+
   for (const order of orders) {
-    const hasPaidBill = order.bills.some(
-      bill => bill.status === "PAID"
-    );
-
-    if (hasPaidBill) {
-      continue;
-    }
-
-    const unpaidBills = order.bills.filter(
-      bill => bill.status === "UNPAID"
-    );
-
-    for (const bill of unpaidBills) {
-      await prisma.bill.update({
-        where: { id: bill.id },
-        data: { status: "CANCELLED" },
-      });
+    try {
+      const cancelledOrder = await cancelOrder(
+        order.id,
+        `AUTO_CANCEL_AFTER_${afterHours}H`,
+        {
+          system: true,
+          performedByUserId: SYSTEM_USER_ID,
+        }
+      );
 
       await prisma.auditLog.create({
         data: {
-          action: "AUTO_CANCEL_BILL",
-          entityId: bill.id,
-          reason: `Auto-cancel after ${cfg.afterHours}h inactivity`,
-          performedByUserId: getCurrentUserId(),
+          action: "AUTO_CANCEL_ORDER",
+          entityId: order.id,
+          reason: `Auto-cancel after ${afterHours}h inactivity`,
+          performedByUserId: SYSTEM_USER_ID,
         },
       });
 
       await pushOutbox({
-        entityType: "BILL",
-        entityId: bill.id,
-        action: "AUTO_CANCEL",
-        payload: bill,
-      });
-    }
-
-    const cancelledOrder = await prisma.order.update({
-      where: { id: order.id },
-      data: { status: ORDER_STATUS.CANCELLED },
-    });
-
-    if (order.orderType === "DINE_IN" && order.tableNo) {
-      await prisma.table.updateMany({
-        where: {
-          name: order.tableNo,
-          status: { not: "MAINTENANCE" },
-        },
-        data: { status: "FREE" },
-      });
-    }
-
-    await prisma.auditLog.create({
-      data: {
-        action: "AUTO_CANCEL_ORDER",
+        entityType: "ORDER",
         entityId: order.id,
-        reason: `Auto-cancel after ${cfg.afterHours}h inactivity`,
-        performedByUserId: getCurrentUserId(),
-      },
-    });
-
-    await pushOutbox({
-      entityType: "ORDER",
-      entityId: order.id,
-      action: "AUTO_CANCEL",
-      payload: cancelledOrder,
-    });
+        action: "AUTO_CANCEL",
+        payload: cancelledOrder,
+      });
+    }
+    catch (err) {
+      console.error(
+        `[AUTO-CANCEL] FAILED for order ${order.id}`,
+        err
+      );
+    }
   }
 }
 
+const KITCHEN_STALE_MS = 12 * 60 * 60 * 1000;
+
 export async function autoCancelStaleKitchenTickets() {
-  const cutoff = new Date(Date.now() - HOURS_12);
+  const cutoff = new Date(Date.now() - KITCHEN_STALE_MS);
 
   const tickets = await prisma.kitchenTicket.findMany({
     where: {
       createdAt: { lt: cutoff },
       status: "OPEN",
     },
-    include: {
-      items: true,
-    },
+    select: { id: true },
   });
 
+  if (tickets.length === 0) return;
+
   for (const ticket of tickets) {
-    await prisma.kitchenItem.updateMany({
-      where: {
-        kitchenId: ticket.id,
-        status: { notIn: ["DONE", "CANCELLED"] },
-      },
-      data: { status: "CANCELLED" },
-    });
+    try {
+      await prisma.kitchenItem.updateMany({
+        where: {
+          kitchenId: ticket.id,
+          status: { notIn: ["DONE", "CANCELLED"] },
+        },
+        data: { status: "CANCELLED" },
+      });
 
-    await prisma.kitchenTicket.update({
-      where: { id: ticket.id },
-      data: { status: "CANCELLED" },
-    });
+      const cancelledTicket = await prisma.kitchenTicket.update({
+        where: { id: ticket.id },
+        data: { status: "CANCELLED" },
+      });
 
-    await prisma.auditLog.create({
-      data: {
-        action: "AUTO_CANCEL_KITCHEN_TICKET",
+      await prisma.auditLog.create({
+        data: {
+          action: "AUTO_CANCEL_KITCHEN_TICKET",
+          entityId: ticket.id,
+          reason: "Auto-cancel after 12h inactivity",
+          performedByUserId: SYSTEM_USER_ID,
+        },
+      });
+
+      await pushOutbox({
+        entityType: "KITCHEN_TICKET",
         entityId: ticket.id,
-        reason: "Auto-cancel after 12h inactivity",
-        performedByUserId: getCurrentUserId(),
-      },
-    });
+        action: "AUTO_CANCEL",
+        payload: cancelledTicket,
+      });
+    }
+    catch (err) {
+      console.error(
+        "[AUTO-CANCEL] Failed to cancel kitchen ticket",
+        ticket.id,
+        err
+      );
+    }
   }
 }

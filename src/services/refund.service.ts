@@ -43,10 +43,10 @@ export async function refundOrder(input: {
       throw new Error("Bill not found for this order");
     }
 
-    const totalPaid = bill.payments.reduce(
-      (sum, p) => sum + p.amount,
-      0
-    );
+    // ✅ Count ONLY positive payments
+    const totalPaid = bill.payments
+      .filter(p => p.amount > 0)
+      .reduce((sum, p) => sum + p.amount, 0);
 
     const refundedAgg = await prisma.refund.aggregate({
       where: { billId },
@@ -56,8 +56,12 @@ export async function refundOrder(input: {
     const alreadyRefunded =
       refundedAgg._sum.amount ?? 0;
 
-    if (amount > totalPaid - alreadyRefunded) {
-      throw new Error("Refund exceeds paid amount");
+    const refundable = totalPaid - alreadyRefunded;
+
+    if (amount > refundable) {
+      throw new Error(
+        `Refund exceeds refundable amount (₹${refundable})`
+      );
     }
   }
 
@@ -72,16 +76,6 @@ export async function refundOrder(input: {
       },
     });
     
-    if (billId) {
-      await tx.payment.create({
-        data: {
-          billId,
-          amount: -amount,
-          mode: "REFUND",
-        },
-      });
-    }
-
     await tx.auditLog.create({
       data: {
         action: "REFUND_ORDER",

@@ -7,7 +7,7 @@ export async function seedMenuItems() {
       {
         name: "Idly",
         price: 40,
-        session: SESSIONS.MORNING,
+        session: SESSIONS.BREAKFAST,
         isEnabled: true,
         isActive: true,
         sessionOverride: false,
@@ -15,7 +15,7 @@ export async function seedMenuItems() {
       {
         name: "Dosa",
         price: 60,
-        session: SESSIONS.MORNING,
+        session: SESSIONS.BREAKFAST,
         isEnabled: true,
         isActive: true,
         sessionOverride: false,
@@ -23,7 +23,7 @@ export async function seedMenuItems() {
       {
         name: "Meals",
         price: 120,
-        session: SESSIONS.AFTERNOON,
+        session: SESSIONS.LUNCH,
         isEnabled: true,
         isActive: true,
         sessionOverride: false,
@@ -31,7 +31,7 @@ export async function seedMenuItems() {
       {
         name: "Coffee",
         price: 20,
-        session: SESSIONS.MORNING,
+        session: SESSIONS.LUNCH,
         isEnabled: true,
         isActive: true,
         sessionOverride: false,
@@ -39,7 +39,7 @@ export async function seedMenuItems() {
       {
         name: "Tea",
         price: 15,
-        session: SESSIONS.EVENING,
+        session: SESSIONS.DINNER,
         isEnabled: true,
         isActive: true,
         sessionOverride: false,

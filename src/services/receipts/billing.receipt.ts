@@ -1,15 +1,15 @@
 import { Bill, OrderItem, MenuItem } from "@prisma/client";
 import { prisma } from "../../db/prisma";
 import { Response } from "express";
+import {
+  getSetting,
+  ReceiptSetting,
+} from "../../services/settings.service";
+import { SETTINGS_DEFAULTS } from "../settings.default";
 
-type ReceiptConfig = {
-  restaurantName?: string;
-  gstin?: string;
-  header?: string;
-  footer?: string;
-  showGstBreakup?: boolean;
-};
-
+/* =========================
+   HTTP HANDLER
+========================= */
 export async function generateBillingReceipt(
   billId: string,
   res: Response
@@ -34,30 +34,21 @@ export async function generateBillingReceipt(
     return;
   }
 
-  const receiptSetting = await prisma.setting.findUnique({
-    where: { key: "receipt" },
-  });
-
-  const receiptCfg =
-    (receiptSetting?.value as {
-      restaurantName?: string;
-      gstin?: string;
-      header?: string;
-      footer?: string;
-      showGstBreakup?: boolean;
-    }) ?? {};
-
-  const text = buildThermalReceipt(bill, receiptCfg);
-
-  res.setHeader(
-    "Content-Type",
-    "text/plain; charset=utf-8"
+  const receipt = await getSetting<ReceiptSetting>(
+    "receipt",
+    SETTINGS_DEFAULTS.receipt
   );
-  res.setHeader("X-Receipt-Type", "BILLING");
 
+  const text = buildThermalReceipt(bill, receipt);
+
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("X-Receipt-Type", "BILLING");
   res.send(text);
 }
 
+/* =========================
+   RECEIPT BUILDER
+========================= */
 export function buildThermalReceipt(
   bill: Bill & {
     order: {
@@ -66,57 +57,67 @@ export function buildThermalReceipt(
       })[];
     };
   },
-  receipt: ReceiptConfig
+  receipt: ReceiptSetting
 ) {
-  const money = (v: number) => `₹${v.toFixed(2)}`;
-
+  const WIDTH = 32;
   const lines: string[] = [];
 
-  // ───── HEADER ─────
-  lines.push(center(receipt.header || "RECEIPT"));
-  lines.push("--------------------------------");
+  /* ---------- HEADER ---------- */
+  if (receipt.restaurantName)
+    lines.push(center(receipt.restaurantName, WIDTH));
 
-  // ───── META ─────
+  lines.push("-".repeat(WIDTH));
+  lines.push(`Order: ${bill.orderId.slice(-6)}`);
   lines.push(`Bill: ${bill.id.slice(-6)}`);
   lines.push(`Date: ${bill.createdAt.toLocaleString()}`);
-  lines.push("--------------------------------");
+  lines.push("-".repeat(WIDTH));
 
-  // ───── ITEMS ─────
-  bill.order.items.forEach((i) => {
-    lines.push(
-      `${i.menuItem.name}`
-    );
-    lines.push(
-      `  ${i.qty} x ${money(i.price)} = ${money(i.qty * i.price)}`
-    );
-  });
+  /* ---------- ITEMS ---------- */
+  for (const item of bill.order.items) {
+    const label = `  * ${item.menuItem.name} x  ${item.qty}`;
 
-  lines.push("--------------------------------");
+    // Fits in one line
+    if (label.length <= WIDTH) {
+      lines.push(label);
+    }
+    else {
+      wrapText(item.menuItem.name, WIDTH).forEach(l =>
+        lines.push(l)
+      );
+      lines.push(`x${item.qty}`);
+    }
+  }
 
-  // ───── TOTALS ─────
-  // lines.push(`Subtotal: ${money(bill.subtotal)}`);
+  lines.push("-".repeat(WIDTH));
 
-  // if (bill.gstRate > 0) {
-  //   if (receipt.showGstBreakup) {
-  //     const half = bill.gstAmount / 2;
-  //     lines.push(`CGST: ${money(half)}`);
-  //     lines.push(`SGST: ${money(half)}`);
-  //   } else {
-  //     lines.push(`GST: ${money(bill.gstAmount)}`);
-  //   }
-  // }
-
-  lines.push(`TOTAL: ${money(bill.total)}`);
-  lines.push("--------------------------------");
-
-  // ───── FOOTER ─────
-  lines.push(center(receipt.footer || "Thank you!"));
-  lines.push("\n\n"); // paper feed
-
+  lines.push("\n\n");
   return lines.join("\n");
 }
 
+/* =========================
+   HELPERS
+========================= */
 function center(text: string, width = 32) {
-  const pad = Math.max(0, Math.floor((width - text.length) / 2));
+  const pad = Math.max(
+    0,
+    Math.floor((width - text.length) / 2)
+  );
   return " ".repeat(pad) + text;
+}
+
+function wrapText(text: string, width: number) {
+  const lines: string[] = [];
+  let current = "";
+
+  for (const word of text.split(" ")) {
+    if ((current + word).length > width) {
+      lines.push(current.trimEnd());
+      current = word + " ";
+    } else {
+      current += word + " ";
+    }
+  }
+
+  if (current.trim()) lines.push(current.trimEnd());
+  return lines;
 }

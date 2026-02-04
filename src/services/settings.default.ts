@@ -23,10 +23,14 @@ export const SETTINGS_DEFAULTS = {
 
   receipt: {
     restaurantName: "Hotel",
-    gstin: "33AAAAA0000A1Z5",
-    header: "Welcome",
+    gstin: "",
+    header: "RECEIPT",
     footer: "Thank you!",
     showGstBreakup: true,
+  },
+
+  sync: {
+    enabled: true,
   },
 } as const;
 

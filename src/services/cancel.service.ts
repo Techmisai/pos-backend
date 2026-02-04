@@ -1,9 +1,12 @@
 import { prisma } from "../db/prisma";
 import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
-import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
-export async function cancelOrder(orderId: string, reason: string) {
+export async function cancelOrder(
+  orderId: string,
+  reason: string,
+  opts?: { system?: boolean; performedByUserId?: string | null }
+) {
   const order = await prisma.order.findUnique({
     where: { id: orderId },
     include: { bills: true },
@@ -11,12 +14,16 @@ export async function cancelOrder(orderId: string, reason: string) {
 
   if (!order) throw new Error("Order not found");
 
-  const activeBill = order.bills.find(
-    b => b.status === "UNPAID" || b.status === "PAID"
-  );
+  const isSystem = opts?.system === true;
 
-  if (activeBill) {
-    throw new Error("Order has active billing. Cancel bill first.");
+  if (!isSystem) {
+    const activeBill = order.bills.find(
+      b => b.status === "UNPAID" || b.status === "PAID"
+    );
+
+    if (activeBill) {
+      throw new Error("Order has active billing. Cancel bill first.");
+    }
   }
 
   const cancelled = await prisma.order.update({
@@ -36,17 +43,17 @@ export async function cancelOrder(orderId: string, reason: string) {
 
   await prisma.auditLog.create({
     data: {
-      action: "CANCEL_ORDER",
+      action: isSystem ? "AUTO_CANCEL_ORDER" : "CANCEL_ORDER",
       entityId: orderId,
       reason,
-      performedByUserId: getCurrentUserId(),
+      performedByUserId: opts?.performedByUserId ?? null,
     },
   });
 
   await pushOutbox({
     entityType: "ORDER",
     entityId: orderId,
-    action: "CANCEL",
+    action: isSystem ? "AUTO_CANCEL" : "CANCEL",
     payload: cancelled,
   });
 

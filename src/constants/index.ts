@@ -24,7 +24,7 @@ export const ORDER_STATUS = {
 } as const;
 
 export const SESSIONS = {
-  MORNING: "MORNING",
-  AFTERNOON: "AFTERNOON",
-  EVENING: "EVENING",
+  BREAKFAST: "BREAKFAST",
+  LUNCH: "LUNCH",
+  DINNER: "DINNER",
 } as const;

@@ -5,19 +5,19 @@ export async function seedSessions() {
   await prisma.session.createMany({
     data: [
       {
-        name: SESSIONS.MORNING,
+        name: SESSIONS.BREAKFAST,
         isActive: true,
         startTime: "06:00",
         endTime: "11:30",
       },
       {
-        name: SESSIONS.AFTERNOON,
+        name: SESSIONS.LUNCH,
         isActive: false,
         startTime: "12:00",
         endTime: "16:00",
       },
       {
-        name: SESSIONS.EVENING,
+        name: SESSIONS.DINNER,
         isActive: false,
         startTime: "17:00",
         endTime: "22:30",
