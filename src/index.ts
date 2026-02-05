@@ -496,15 +496,28 @@ app.post("/menu/items", async (req, res) => {
     return res.status(400).json({ error: "Invalid input" });
   }
 
+  const lastItem = await prisma.menuItem.findFirst({
+    orderBy: { serialNo: "desc" },
+    select: { serialNo: true },
+  });
+
+  const nextSerialNo = lastItem ? lastItem.serialNo + 1 : 1;
+
   const item = await prisma.menuItem.create({
-    data: { name: name.trim(), price, session, isEnabled },
+    data: {
+      serialNo: nextSerialNo,
+      name: name.trim(),
+      price,
+      session,
+      isEnabled,
+    },
   });
 
   await prisma.auditLog.create({
     data: {
       action: "CREATE_MENU_ITEM",
       entityId: item.id,
-      reason: `Menu item created: ${item.name}`,
+      reason: `Menu item created: ${item.name} (#${item.serialNo})`,
       performedByUserId: getCurrentUserId(),
     },
   });
@@ -639,7 +652,7 @@ app.get("/menu/items", async (_req, res) => {
 app.get("/menu/items/all", async (_req, res) => {
   const items = await prisma.menuItem.findMany({
     where: { isActive: true },
-    orderBy: { name: "asc" },
+    orderBy: { serialNo: "asc" },
   });
 
   res.json(items);

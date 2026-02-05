@@ -10,5 +10,4 @@ export async function runAllSeeds() {
   // await seedTables();
   // await seedSessions();
   // await seedMenuItems();
-  // await seedUsers();
 }

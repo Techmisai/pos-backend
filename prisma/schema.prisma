@@ -32,6 +32,7 @@ model Session {
 
 model MenuItem {
   id              String   @id @default(uuid())
+  serialNo        Int      @unique
   name            String
   price           Int
   isEnabled       Boolean  @default(true)
