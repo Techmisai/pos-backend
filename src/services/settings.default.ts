@@ -14,7 +14,7 @@ export const SETTINGS_DEFAULTS = {
   },
 
   autoCancel: {
-    afterHours: 48,
+    afterHours: 10,
   },
 
   autoSession: {

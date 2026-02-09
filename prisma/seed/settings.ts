@@ -23,7 +23,7 @@ export async function seedSettings() {
     {
       key: "autoCancel",
       value: {
-        afterHours: 48,
+        afterHours: 10,
       },
     },
     {

@@ -4,7 +4,7 @@ import { cancelOrder } from "../services/cancel.service";
 import { pushOutbox } from "../sync/outbox";
 
 const SYSTEM_USER_ID: string | null = null;
-const DEFAULT_AFTER_HOURS = 48;
+const DEFAULT_AFTER_HOURS = 10;
 
 export async function autoCancelStaleOrders() {
 

@@ -1313,18 +1313,29 @@ app.get("/kitchen/orders", async (_req, res) => {
   }
 
   const tickets = await prisma.kitchenTicket.findMany({
-    where: { status: { not: "COMPLETED" } },
+    where: {
+      status: "OPEN",
+      order: {
+        status: {
+          notIn: ["CANCELLED", "COMPLETED"],
+        },
+      },
+    },
     include: {
       order: true,
       items: {
         include: {
           orderItem: {
-            include: { menuItem: true },
+            include: {
+              menuItem: true,
+            },
           },
         },
       },
     },
-    orderBy: { createdAt: "asc" },
+    orderBy: {
+      createdAt: "asc",
+    },
   });
 
   res.json(tickets);
@@ -1362,55 +1373,6 @@ app.patch("/kitchen/items/:id/status", async (req, res) => {
 
   res.json(item);
 });
-
-// app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
-//   if (!(await isKitchenEnabled())) {
-//     return res.status(403).json({ error: "Kitchen module disabled" });
-//   }
-
-//   const { ticketId } = req.params;
-
-//   const ticket = await prisma.kitchenTicket.findUnique({
-//     where: { id: ticketId },
-//     include: { items: true },
-//   });
-
-//   if (!ticket) {
-//     return res.status(404).json({ error: "Ticket not found" });
-//   }
-
-//   const hasPending = ticket.items.some(
-//     i => i.status !== "DONE" && i.status !== "CANCELLED"
-//   );
-
-//   if (hasPending) {
-//     return res.status(400).json({ error: "Items still pending" });
-//   }
-
-//   await prisma.kitchenTicket.update({
-//     where: { id: ticket.id },
-//     data: {
-//       status: "COMPLETED",
-//     },
-//   });
-
-//   const openTickets = await prisma.kitchenTicket.count({
-//     where: {
-//       orderId: ticket.orderId,
-//       status: { not: "COMPLETED" },
-//     },
-//   });
-
-//   await prisma.order.update({
-//     where: { id: ticket.orderId },
-//     data: { status: openTickets === 0 ? "READY" : "CREATED" },
-//   });
-
-//   res.json({
-//     ticketId: ticket.id,
-//     orderId: ticket.orderId,
-//   });
-// });
 
 app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
   if (!(await isKitchenEnabled())) {
@@ -1640,6 +1602,89 @@ app.post("/kitchen/complete-all", async (_req, res) => {
 
   res.json({
     completedTickets: tickets.length,
+  });
+});
+
+app.post("/kitchen/ticket/:ticketId/cancel", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const { ticketId } = req.params;
+  const { reason } = req.body;
+
+  if (!reason) {
+    return res.status(400).json({
+      error: "Cancel reason required",
+    });
+  }
+
+  const ticket = await prisma.kitchenTicket.findUnique({
+    where: { id: ticketId },
+    include: { items: true },
+  });
+
+  if (!ticket) {
+    return res.status(404).json({
+      error: "Kitchen ticket not found",
+    });
+  }
+
+  if (ticket.status === "CANCELLED") {
+    return res.json({
+      ticketId,
+      alreadyCancelled: true,
+    });
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.kitchenItem.updateMany({
+      where: {
+        kitchenId: ticket.id,
+        status: { notIn: ["DONE", "CANCELLED"] },
+      },
+      data: {
+        status: "CANCELLED",
+      },
+    });
+
+    await tx.kitchenTicket.update({
+      where: { id: ticket.id },
+      data: {
+        status: "CANCELLED",
+      },
+    });
+
+    const openTickets = await tx.kitchenTicket.count({
+      where: {
+        orderId: ticket.orderId,
+        status: { notIn: ["COMPLETED", "CANCELLED"] },
+      },
+    });
+
+    await tx.order.update({
+      where: { id: ticket.orderId },
+      data: {
+        status: openTickets === 0 ? "CREATED" : "CREATED",
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        action: "CANCEL_KITCHEN_TICKET",
+        entityId: ticket.id,
+        reason,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+  });
+
+  res.json({
+    ticketId,
+    orderId: ticket.orderId,
+    cancelled: true,
   });
 });
 

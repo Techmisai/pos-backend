@@ -25,7 +25,7 @@ export function normalizeSetting(key: string, value: any): JsonValue {
 
   if (key === "autoCancel") {
     return {
-      afterHours: Number(value.afterHours) || 48,
+      afterHours: Number(value.afterHours) || 10,
     };
   }
 
