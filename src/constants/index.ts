@@ -10,7 +10,7 @@ export type UserRole =
 
 export const ORDER_TYPES = {
   DINE_IN: "DINE_IN",
-  PARCEL: "PARCEL",
+  QO: "QO",
   DELIVERY: "DELIVERY",
 } as const;
 

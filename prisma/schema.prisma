@@ -30,24 +30,40 @@ model Session {
   createdAt DateTime @default(now())
 }
 
+model Category {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  menuItems MenuItem[]
+}
+
 model MenuItem {
   id              String   @id @default(uuid())
   serialNo        Int      @unique
   name            String
   price           Int
+  parcelPrice     Int?
   isEnabled       Boolean  @default(true)
   isActive        Boolean  @default(true)
   sessionOverride Boolean  @default(false)
-  session         String // session name
+  session         String
   createdAt       DateTime @default(now())
+
+  categoryId String?
+  category   Category? @relation(fields: [categoryId], references: [id])
 
   externalMaps ExternalMenuMap[]
   orderItems   OrderItem[]
+
+  @@index([categoryId])
 }
 
 model Order {
   id        String   @id @default(uuid())
-  orderType String // DINE_IN / PARCEL / DELIVERY
+  orderType String // DINE_IN / QO / DELIVERY
+  qoType    String?
   status    String // CREATED / PREPARING / READY / COMPLETED / CANCELLED
   tableNo   String? // optional
   session   String   @default("UNKNOWN")

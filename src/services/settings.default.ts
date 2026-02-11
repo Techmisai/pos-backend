@@ -32,6 +32,8 @@ export const SETTINGS_DEFAULTS = {
   sync: {
     enabled: true,
   },
+
+  qoType: 1,
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS_DEFAULTS;

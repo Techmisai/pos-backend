@@ -216,13 +216,13 @@ app.use(posLockGuard);
 // ───── ORDER MANAGEMENT ─────
 
 app.post("/orders", async (req, res) => {
-  const { orderType, tableNo } = req.body;
+  const { orderType, tableNo, qoType } = req.body;
 
   if (!Object.values(ORDER_TYPES).includes(orderType)) {
     return res.status(400).json({ error: "Invalid order type" });
   }
 
-  const order = await createOrder({ orderType, tableNo });
+  const order = await createOrder({ orderType, tableNo, qoType });
   res.json(order);
 });
 
@@ -254,6 +254,14 @@ app.post("/orders/:orderId/items", async (req, res) => {
     return res.status(400).json({ error: "Invalid input" });
   }
 
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    return res.status(404).json({ error: "Order not found" });
+  }
+
   const menuItem = await prisma.menuItem.findUnique({
     where: { id: menuItemId },
   });
@@ -266,11 +274,17 @@ app.post("/orders/:orderId/items", async (req, res) => {
     return res.status(400).json({ error: "Menu item is disabled" });
   }
 
+  const finalPrice =
+    order.orderType === "QO" &&
+    order.qoType === "PARCEL"
+      ? menuItem.parcelPrice ?? menuItem.price
+      : menuItem.price;
+
   const item = await addItemToOrder({
     orderId,
     menuItemId,
     qty,
-    price: menuItem.price,
+    price: finalPrice,
   });
 
   res.json(item);
@@ -306,6 +320,46 @@ app.patch("/orders/items/:orderItemId/qty", async (req, res) => {
     });
 
     res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/orders/items/:orderItemId", async (req, res) => {
+  const { orderItemId } = req.params;
+
+  try {
+    const orderItem = await prisma.orderItem.findUnique({
+      where: { id: orderItemId },
+    });
+
+    if (!orderItem) {
+      return res.status(404).json({ error: "Order item not found" });
+    }
+
+    await assertPosEditableOrder(orderItem.orderId);
+
+    await prisma.orderItem.delete({
+      where: { id: orderItemId },
+    });
+
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/orders/:orderId/items", async (req, res) => {
+  const { orderId } = req.params;
+
+  try {
+    await assertPosEditableOrder(orderId);
+
+    await prisma.orderItem.deleteMany({
+      where: { orderId },
+    });
+
+    res.json({ success: true });
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
@@ -415,13 +469,13 @@ app.get("/orders/today", async (_req, res) => {
 
   const todayCounters: Record<string, number> = {
     DINE_IN: 0,
-    PARCEL: 0,
+    QO: 0,
     DELIVERY: 0,
   };
 
   const yesterdayCounters: Record<string, number> = {
     DINE_IN: 0,
-    PARCEL: 0,
+    QO: 0,
     DELIVERY: 0,
   };
 
@@ -487,13 +541,113 @@ app.post("/bills/:billId/cancel", async (req, res) => {
   }
 });
 
+// ───── MENU CATEGORY MANAGEMENT ─────
+
+app.post("/categories", async (req, res) => {
+  try {
+    const { name } = req.body;
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({ error: "Name required" });
+    }
+
+    const existing = await prisma.category.findUnique({
+      where: { name: name.trim() },
+    });
+
+    if (existing) {
+      return res.status(400).json({ error: "Category already exists" });
+    }
+
+    const category = await prisma.category.create({
+      data: { name: name.trim() },
+    });
+
+    res.json(category);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to create category" });
+  }
+});
+
+app.get("/categories", async (_req, res) => {
+  try {
+    const categories = await prisma.category.findMany({
+      where: { isActive: true },
+      orderBy: { name: "asc" },
+    });
+
+    res.json(categories);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch categories" });
+  }
+});
+
+app.put("/categories/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, isActive } = req.body;
+
+    const updated = await prisma.category.update({
+      where: { id },
+      data: {
+        ...(name !== undefined && { name: name.trim() }),
+        ...(isActive !== undefined && { isActive }),
+      },
+    });
+
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to update category" });
+  }
+});
+
+app.delete("/categories/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const usageCount = await prisma.menuItem.count({
+      where: { categoryId: id, isActive: true },
+    });
+
+    if (usageCount > 0) {
+      return res.status(400).json({
+        error: "Cannot delete category. It is used by menu items.",
+      });
+    }
+
+    await prisma.category.update({
+      where: { id },
+      data: { isActive: false },
+    });
+
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to delete category" });
+  }
+});
+
 // ───── MENU MANAGEMENT ─────
 
 app.post("/menu/items", async (req, res) => {
-  const { name, price, session, isEnabled = true } = req.body;
+  const {
+    name,
+    price,
+    parcelPrice,
+    session,
+    categoryId,
+    isEnabled = true,
+  } = req.body;
 
-  if (!name || price <= 0 || !session) {
+  if (!name || price <= 0 || !session || !categoryId) {
     return res.status(400).json({ error: "Invalid input" });
+  }
+
+  const category = await prisma.category.findUnique({
+    where: { id: categoryId },
+  });
+
+  if (!category || !category.isActive) {
+    return res.status(400).json({ error: "Invalid category" });
   }
 
   const lastItem = await prisma.menuItem.findFirst({
@@ -502,15 +656,19 @@ app.post("/menu/items", async (req, res) => {
   });
 
   const nextSerialNo = lastItem ? lastItem.serialNo + 1 : 1;
+  const finalParcelPrice = parcelPrice !== undefined ? parcelPrice : price;
 
   const item = await prisma.menuItem.create({
     data: {
       serialNo: nextSerialNo,
       name: name.trim(),
       price,
+      parcelPrice: finalParcelPrice,
       session,
       isEnabled,
+      categoryId,
     },
+    include: { category: true },
   });
 
   await prisma.auditLog.create({
@@ -534,15 +692,48 @@ app.post("/menu/items", async (req, res) => {
 
 app.patch("/menu/items/:id", async (req, res) => {
   const { id } = req.params;
-  const { name, price, session } = req.body;
+  const { name, price, parcelPrice, session, categoryId } = req.body;
+
+  const existing = await prisma.menuItem.findUnique({
+    where: { id },
+  });
+
+  if (!existing) {
+    return res.status(404).json({ error: "Menu item not found" });
+  }
+
+  if (categoryId !== undefined) {
+    const category = await prisma.category.findUnique({
+      where: { id: categoryId },
+    });
+
+    if (!category || !category.isActive) {
+      return res.status(400).json({ error: "Invalid category" });
+    }
+  }
+
+  let updatedParcelPrice = existing.parcelPrice;
+
+  if (price !== undefined) {
+    if (existing.parcelPrice === existing.price) {
+      updatedParcelPrice = price;
+    }
+  }
+
+  if (parcelPrice !== undefined) {
+    updatedParcelPrice = parcelPrice;
+  }
 
   const item = await prisma.menuItem.update({
     where: { id },
     data: {
-      ...(name && { name: name.trim() }),
-      ...(price && { price }),
-      ...(session && { session }),
+      ...(name !== undefined && { name: name.trim() }),
+      ...(price !== undefined && { price }),
+      ...(session !== undefined && { session }),
+      ...(categoryId !== undefined && { categoryId }),
+      parcelPrice: updatedParcelPrice,
     },
+    include: { category: true },
   });
 
   await prisma.auditLog.create({
@@ -571,15 +762,14 @@ app.patch("/menu/items/:id/enable", async (req, res) => {
   const item = await prisma.menuItem.update({
     where: { id },
     data: { isEnabled },
+    include: { category: true },
   });
 
   await prisma.auditLog.create({
     data: {
       action: isEnabled ? "ENABLE_MENU_ITEM" : "DISABLE_MENU_ITEM",
       entityId: item.id,
-      reason: isEnabled
-        ? `Menu item enabled: ${item.name}`
-        : `Menu item disabled: ${item.name}`,
+      reason: `${isEnabled ? "Enabled" : "Disabled"} ${item.name}`,
       performedByUserId: getCurrentUserId(),
     },
   });
@@ -601,13 +791,14 @@ app.patch("/menu/items/:id/sessionOverride", async (req, res) => {
   const item = await prisma.menuItem.update({
     where: { id },
     data: { sessionOverride },
+    include: { category: true },
   });
 
   await prisma.auditLog.create({
     data: {
       action: "UPDATE_MENU_ITEM_SESSION_OVERRIDE",
       entityId: item.id,
-      reason: `Session override ${sessionOverride ? "enabled" : "disabled"} for ${item.name}`,
+      reason: `Session override updated`,
       performedByUserId: getCurrentUserId(),
     },
   });
@@ -644,6 +835,7 @@ app.get("/menu/items", async (_req, res) => {
   const items = await prisma.menuItem.findMany({
     where,
     orderBy: { name: "asc" },
+    include: { category: true },
   });
 
   res.json(items);
@@ -653,6 +845,7 @@ app.get("/menu/items/all", async (_req, res) => {
   const items = await prisma.menuItem.findMany({
     where: { isActive: true },
     orderBy: { serialNo: "asc" },
+    include: { category: true },
   });
 
   res.json(items);
@@ -667,13 +860,14 @@ app.delete("/menu/items/:id", async (req, res) => {
       isActive: false,
       isEnabled: false,
     },
+    include: { category: true },
   });
 
   await prisma.auditLog.create({
     data: {
       action: "DELETE_MENU_ITEM",
       entityId: item.id,
-      reason: `Menu item soft deleted: ${item.name}`,
+      reason: `Menu item soft deleted`,
       performedByUserId: getCurrentUserId(),
     },
   });
@@ -1150,6 +1344,50 @@ app.get("/tables", async (_req, res) => {
 
   res.json(tables);
 });
+
+// app.get("/tables", async (_req, res) => {
+//   const tables = await prisma.table.findMany({
+//     where: { isActive: true },
+//   });
+
+//   const activeOrders = await prisma.order.findMany({
+//     where: {
+//       orderType: "DINE_IN",
+//       status: { notIn: ["CANCELLED", "COMPLETED"] },
+//     },
+//     select: {
+//       tableNo: true,
+//       status: true,
+//     },
+//   });
+
+//   const orderByTable = new Map<string, string>();
+//   for (const o of activeOrders) {
+//     if (!o.tableNo) continue;
+//     orderByTable.set(o.tableNo, o.status);
+//   }
+
+//   const result = tables.map((t) => {
+//     const orderStatus = orderByTable.get(t.name);
+
+//     return {
+//       id: t.id,
+//       name: t.name,
+//       status: t.status,
+//       capacity: t.capacity,
+//       isActive: t.isActive,
+//       hasReadyOrder: orderStatus === "READY",
+//     };
+//   });
+
+//   result.sort((a, b) => {
+//     const na = parseInt(a.name.replace(/\D/g, ""), 10);
+//     const nb = parseInt(b.name.replace(/\D/g, ""), 10);
+//     return na - nb;
+//   });
+
+//   res.json(result);
+// });
 
 app.get("/tables/all", async (_req, res) => {
   const tables = await prisma.table.findMany();
@@ -1905,7 +2143,7 @@ app.get("/reports/orders", async (req, res) => {
   const [orders, totalOrders] = await prisma.$transaction([
     prisma.order.findMany({
       where: whereOrders,
-      orderBy: { createdAt: "asc" },
+      orderBy: { createdAt: "desc" },
       skip,
       take: pageSize,
       include: {
@@ -1987,7 +2225,7 @@ app.get("/reports/order-items", async (req, res) => {
       skip,
       take: pageSize,
       orderBy: {
-        order: { createdAt: "asc" },
+        order: { createdAt: "desc" },
       },
       include: {
         menuItem: {
@@ -2046,7 +2284,7 @@ app.get("/reports/bills", async (req, res) => {
       where,
       skip,
       take: pageSize,
-      orderBy: { createdAt: "asc" },
+      orderBy: { createdAt: "desc" },
       include: {
         order: {
           select: {
@@ -2122,7 +2360,7 @@ app.get("/reports/payments", async (req, res) => {
       where: {
         createdAt: { gte: start, lt: end },
       },
-      orderBy: { createdAt: "asc" },
+      orderBy: { createdAt: "desc" },
       skip,
       take: pageSize,
       include: {
@@ -2178,7 +2416,7 @@ app.get("/reports/refunds", async (req, res) => {
       where,
       skip,
       take: pageSize,
-      orderBy: { createdAt: "asc" },
+      orderBy: { createdAt: "desc" },
       include: {
         order: {
           select: {

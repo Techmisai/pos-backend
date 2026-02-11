@@ -95,7 +95,12 @@ export function buildOrderInvoiceText(
 
   /* ───── ORDER META ───── */
   lines.push(`Order: ${order.id.slice(-6)}`);
-  lines.push(`Type: ${order.orderType}`);
+  if (order.orderType === "QO" && order.qoType) {
+    lines.push(`Type: QO (${order.qoType})`);
+  }
+  else {
+    lines.push(`Type: ${order.orderType}`);
+  }
   if (order.tableNo) lines.push(`Table: ${order.tableNo}`);
   lines.push(`Status: ${order.status}`);
   lines.push(
