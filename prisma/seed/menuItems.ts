@@ -118,6 +118,7 @@ export async function seedMenuItems() {
         name: item.name,
         price: item.price,
         parcelPrice: item.price,
+        premiumPrice: item.price,
         session:
           i < 20
             ? SESSIONS.BREAKFAST

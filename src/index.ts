@@ -262,6 +262,16 @@ app.post("/orders/:orderId/items", async (req, res) => {
     return res.status(404).json({ error: "Order not found" });
   }
 
+  const parcelPriceInclusive = await getSetting<boolean>(
+    "parcelPriceInclusive",
+    SETTINGS_DEFAULTS.parcelPriceInclusive
+  );
+
+  const premiumPriceInclusive = await getSetting<boolean>(
+    "premiumPriceInclusive",
+    SETTINGS_DEFAULTS.premiumPriceInclusive
+  );
+
   const menuItem = await prisma.menuItem.findUnique({
     where: { id: menuItemId },
   });
@@ -274,11 +284,29 @@ app.post("/orders/:orderId/items", async (req, res) => {
     return res.status(400).json({ error: "Menu item is disabled" });
   }
 
-  const finalPrice =
+  let finalPrice = menuItem.price;
+
+  if (
     order.orderType === "QO" &&
-    order.qoType === "PARCEL"
-      ? menuItem.parcelPrice ?? menuItem.price
-      : menuItem.price;
+    order.qoType === "PARCEL" &&
+    parcelPriceInclusive
+  ) {
+    finalPrice = menuItem.parcelPrice ?? menuItem.price;
+  }
+
+  else if (
+    order.orderType === "DINE_IN" &&
+    order.tableNo &&
+    premiumPriceInclusive
+  ) {
+    const table = await prisma.table.findFirst({
+      where: { name: order.tableNo },
+    });
+
+    if (table?.isPremium) {
+      finalPrice = menuItem.premiumPrice ?? menuItem.price;
+    }
+  }
 
   const item = await addItemToOrder({
     orderId,
@@ -633,6 +661,7 @@ app.post("/menu/items", async (req, res) => {
     name,
     price,
     parcelPrice,
+    premiumPrice,
     session,
     categoryId,
     isEnabled = true,
@@ -657,6 +686,7 @@ app.post("/menu/items", async (req, res) => {
 
   const nextSerialNo = lastItem ? lastItem.serialNo + 1 : 1;
   const finalParcelPrice = parcelPrice !== undefined ? parcelPrice : price;
+  const finalPremiumPrice = premiumPrice !== undefined ? premiumPrice : price;
 
   const item = await prisma.menuItem.create({
     data: {
@@ -664,6 +694,7 @@ app.post("/menu/items", async (req, res) => {
       name: name.trim(),
       price,
       parcelPrice: finalParcelPrice,
+      premiumPrice: finalPremiumPrice,
       session,
       isEnabled,
       categoryId,
@@ -692,7 +723,7 @@ app.post("/menu/items", async (req, res) => {
 
 app.patch("/menu/items/:id", async (req, res) => {
   const { id } = req.params;
-  const { name, price, parcelPrice, session, categoryId } = req.body;
+  const { name, price, parcelPrice, premiumPrice, session, categoryId } = req.body;
 
   const existing = await prisma.menuItem.findUnique({
     where: { id },
@@ -724,6 +755,18 @@ app.patch("/menu/items/:id", async (req, res) => {
     updatedParcelPrice = parcelPrice;
   }
 
+  let updatedPremiumPrice = existing.premiumPrice;
+
+  if (price !== undefined) {
+    if (existing.premiumPrice === existing.price) {
+      updatedPremiumPrice = price;
+    }
+  }
+
+  if (premiumPrice !== undefined) {
+    updatedPremiumPrice = premiumPrice;
+  }
+
   const item = await prisma.menuItem.update({
     where: { id },
     data: {
@@ -732,6 +775,7 @@ app.patch("/menu/items/:id", async (req, res) => {
       ...(session !== undefined && { session }),
       ...(categoryId !== undefined && { categoryId }),
       parcelPrice: updatedParcelPrice,
+      premiumPrice: updatedPremiumPrice,
     },
     include: { category: true },
   });
@@ -1241,7 +1285,7 @@ app.post("/sessions/deactivate-all", async (_req, res) => {
 // ───── TABLE MANAGEMENT ─────
 
 app.post("/tables", async (req, res) => {
-  const { name, capacity } = req.body;
+  const { name, capacity, isPremium, categoryId } = req.body;
 
   if (!name || !name.trim()) {
     return res.status(400).json({
@@ -1250,16 +1294,37 @@ app.post("/tables", async (req, res) => {
   }
 
   try {
+    const cleanCategoryId =
+      categoryId && typeof categoryId === "string" && categoryId.trim() !== ""
+        ? categoryId
+        : null;
+
+    if (cleanCategoryId) {
+      const category = await prisma.tableCategory.findUnique({
+        where: { id: cleanCategoryId },
+      });
+
+      if (!category || !category.isActive) {
+        return res.status(400).json({
+          error: "Invalid or inactive category",
+        });
+      }
+    }
+
     const table = await prisma.table.create({
       data: {
         name: name.trim(),
         capacity,
+        isPremium: isPremium ?? false,
+        categoryId: cleanCategoryId,
+      },
+      include: {
+        category: true,
       },
     });
 
     return res.json(table);
-  }
-  catch (err: any) {
+  } catch (err: any) {
     if (err.code === "P2002") {
       return res.status(409).json({
         error: "Table name already exists",
@@ -1269,6 +1334,74 @@ app.post("/tables", async (req, res) => {
     console.error("Create table failed", err);
     return res.status(500).json({
       error: "Failed to create table",
+    });
+  }
+});
+
+app.patch("/tables/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, capacity, isPremium, categoryId } = req.body;
+
+  const existing = await prisma.table.findUnique({
+    where: { id },
+  });
+
+  if (!existing) {
+    return res.status(404).json({
+      error: "Table not found",
+    });
+  }
+
+  try {
+    let cleanCategoryId = undefined;
+
+    if (categoryId !== undefined) {
+      cleanCategoryId =
+        categoryId &&
+        typeof categoryId === "string" &&
+        categoryId.trim() !== ""
+          ? categoryId
+          : null;
+
+      if (cleanCategoryId !== null) {
+        const category = await prisma.tableCategory.findUnique({
+          where: { id: cleanCategoryId },
+        });
+
+        if (!category || !category.isActive) {
+          return res.status(400).json({
+            error: "Invalid or inactive category",
+          });
+        }
+      }
+    }
+
+    const table = await prisma.table.update({
+      where: { id },
+      data: {
+        ...(name && { name: name.trim() }),
+        ...(capacity !== undefined && { capacity }),
+        ...(isPremium !== undefined && { isPremium }),
+        ...(cleanCategoryId !== undefined && {
+          categoryId: cleanCategoryId,
+        }),
+      },
+      include: {
+        category: true,
+      },
+    });
+
+    res.json(table);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Table name already exists",
+      });
+    }
+
+    console.error("Update table failed", err);
+    res.status(500).json({
+      error: "Failed to update table",
     });
   }
 });
@@ -1296,27 +1429,15 @@ app.delete("/tables/:id", async (req, res) => {
       isActive: false,
       status: "MAINTENANCE",
     },
+    include: {
+      category: true,
+    },
   });
 
   res.json({
     message: "Table deactivated (soft delete)",
     table,
   });
-});
-
-app.patch("/tables/:id", async (req, res) => {
-  const { id } = req.params;
-  const { name, capacity } = req.body;
-
-  const table = await prisma.table.update({
-    where: { id },
-    data: {
-      ...(name && { name: name.trim() }),
-      ...(capacity && { capacity }),
-    },
-  });
-
-  res.json(table);
 });
 
 app.patch("/tables/:id/enable", async (req, res) => {
@@ -1326,6 +1447,9 @@ app.patch("/tables/:id/enable", async (req, res) => {
   const table = await prisma.table.update({
     where: { id },
     data: { isActive },
+    include: {
+      category: true,
+    },
   });
 
   res.json(table);
@@ -1334,6 +1458,9 @@ app.patch("/tables/:id/enable", async (req, res) => {
 app.get("/tables", async (_req, res) => {
   const tables = await prisma.table.findMany({
     where: { isActive: true },
+    include: {
+      category: true,
+    },
   });
 
   tables.sort((a, b) => {
@@ -1345,52 +1472,12 @@ app.get("/tables", async (_req, res) => {
   res.json(tables);
 });
 
-// app.get("/tables", async (_req, res) => {
-//   const tables = await prisma.table.findMany({
-//     where: { isActive: true },
-//   });
-
-//   const activeOrders = await prisma.order.findMany({
-//     where: {
-//       orderType: "DINE_IN",
-//       status: { notIn: ["CANCELLED", "COMPLETED"] },
-//     },
-//     select: {
-//       tableNo: true,
-//       status: true,
-//     },
-//   });
-
-//   const orderByTable = new Map<string, string>();
-//   for (const o of activeOrders) {
-//     if (!o.tableNo) continue;
-//     orderByTable.set(o.tableNo, o.status);
-//   }
-
-//   const result = tables.map((t) => {
-//     const orderStatus = orderByTable.get(t.name);
-
-//     return {
-//       id: t.id,
-//       name: t.name,
-//       status: t.status,
-//       capacity: t.capacity,
-//       isActive: t.isActive,
-//       hasReadyOrder: orderStatus === "READY",
-//     };
-//   });
-
-//   result.sort((a, b) => {
-//     const na = parseInt(a.name.replace(/\D/g, ""), 10);
-//     const nb = parseInt(b.name.replace(/\D/g, ""), 10);
-//     return na - nb;
-//   });
-
-//   res.json(result);
-// });
-
 app.get("/tables/all", async (_req, res) => {
-  const tables = await prisma.table.findMany();
+  const tables = await prisma.table.findMany({
+    include: {
+      category: true,
+    },
+  });
 
   tables.sort((a, b) => {
     const aNum = parseInt(a.name.replace(/\D/g, ""), 10);
@@ -1460,9 +1547,117 @@ app.patch("/tables/:id/status", async (req, res) => {
   const updatedTable = await prisma.table.update({
     where: { id },
     data: { status },
+    include: {
+      category: true,
+    },
   });
 
   res.json(updatedTable);
+});
+
+// ───── TABLE CATEGORY MANAGEMENT ─────
+
+app.post("/table-categories", async (req, res) => {
+  const { name } = req.body;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Category name required",
+    });
+  }
+
+  try {
+    const category = await prisma.tableCategory.create({
+      data: {
+        name: name.trim(),
+      },
+    });
+
+    res.json(category);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Category already exists",
+      });
+    }
+
+    console.error("Create table category failed", err);
+    res.status(500).json({
+      error: "Failed to create category",
+    });
+  }
+});
+
+app.get("/table-categories", async (_req, res) => {
+  const categories = await prisma.tableCategory.findMany({
+    where: { isActive: true },
+    orderBy: { name: "asc" },
+  });
+
+  res.json(categories);
+});
+
+app.delete("/table-categories/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const category = await prisma.tableCategory.update({
+    where: { id },
+    data: { isActive: false },
+  });
+
+  res.json(category);
+});
+
+app.patch("/table-categories/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, isActive } = req.body;
+
+  const existing = await prisma.tableCategory.findUnique({
+    where: { id },
+  });
+
+  if (!existing) {
+    return res.status(404).json({
+      error: "Category not found",
+    });
+  }
+
+  if (isActive === false) {
+    const tablesUsing = await prisma.table.count({
+      where: {
+        categoryId: id,
+        isActive: true,
+      },
+    });
+
+    if (tablesUsing > 0) {
+      return res.status(400).json({
+        error: "Cannot disable category. Tables are still assigned.",
+      });
+    }
+  }
+
+  try {
+    const updated = await prisma.tableCategory.update({
+      where: { id },
+      data: {
+        ...(name && { name: name.trim() }),
+        ...(isActive !== undefined && { isActive }),
+      },
+    });
+
+    res.json(updated);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Category name already exists",
+      });
+    }
+
+    res.status(500).json({
+      error: "Failed to update category",
+    });
+  }
 });
 
 // ───── KITCHEN MANAGEMENT ─────

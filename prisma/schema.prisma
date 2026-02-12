@@ -45,6 +45,7 @@ model MenuItem {
   name            String
   price           Int
   parcelPrice     Int?
+  premiumPrice     Int?
   isEnabled       Boolean  @default(true)
   isActive        Boolean  @default(true)
   sessionOverride Boolean  @default(false)
@@ -177,11 +178,26 @@ model SyncOutbox {
 
 model Table {
   id        String   @id @default(uuid())
-  name      String   @unique // T1, T2, A1
+  name      String   @unique
   capacity  Int?
+
+  isPremium Boolean  @default(false)
+
+  categoryId String?
+  category   TableCategory? @relation(fields: [categoryId], references: [id])
+
   isActive  Boolean  @default(true)
   status    String   @default("FREE") // FREE | OCCUPIED | BILLING | MAINTENANCE
   createdAt DateTime @default(now())
+}
+
+model TableCategory {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  tables Table[]
 }
 
 model KitchenTicket {

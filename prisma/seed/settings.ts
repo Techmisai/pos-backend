@@ -42,6 +42,24 @@ export async function seedSettings() {
         showGstBreakup: true,
       },
     },
+    {
+      key: "sync",
+      value: {
+        enabled: true,
+      },
+    },
+    {
+      key: "qoType",
+      value: 1,
+    },
+    {
+      key: "parcelPriceInclusive",
+      value: true,
+    },
+    {
+      key: "premiumPriceInclusive",
+      value: true,
+    },
   ];
 
   for (const s of defaults) {
