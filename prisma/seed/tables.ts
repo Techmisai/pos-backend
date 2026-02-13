@@ -3,59 +3,162 @@ import { prisma } from "../../src/db/prisma";
 export async function seedTables() {
   console.log("🌱 Seeding table categories...");
 
-  const regular = await prisma.tableCategory.upsert({
-    where: { name: "Regular" },
-    update: {},
-    create: {
-      name: "Regular",
-      isActive: true,
-    },
-  });
+  const categoryNames = ["A/C", "BALCONY", "REGULAR", "SIDEWALK"];
 
-  const ac = await prisma.tableCategory.upsert({
-    where: { name: "A/C" },
-    update: {},
-    create: {
-      name: "A/C",
-      isActive: true,
-    },
-  });
+  for (const name of categoryNames) {
+    await prisma.tableCategory.upsert({
+      where: { name },
+      update: {},
+      create: {
+        name,
+        isActive: true,
+      },
+    });
+  }
+
+  const categories = await prisma.tableCategory.findMany();
+  const categoryMap = Object.fromEntries(
+    categories.map((c) => [c.name, c.id])
+  );
 
   console.log("🌱 Seeding tables...");
 
   await prisma.table.createMany({
     data: [
+      // ================= REGULAR =================
       {
-        name: "T1",
+        name: "R1",
         capacity: 4,
         status: "FREE",
         isActive: true,
         isPremium: false,
-        categoryId: regular.id,
+        categoryId: categoryMap["REGULAR"],
       },
       {
-        name: "T2",
+        name: "R2",
         capacity: 4,
         status: "FREE",
         isActive: true,
         isPremium: false,
-        categoryId: regular.id,
+        categoryId: categoryMap["REGULAR"],
       },
       {
-        name: "T3",
+        name: "R3",
         capacity: 6,
         status: "FREE",
         isActive: true,
-        isPremium: true,
-        categoryId: ac.id,
+        isPremium: false,
+        categoryId: categoryMap["REGULAR"],
       },
       {
-        name: "T4",
+        name: "R4",
         capacity: 2,
         status: "FREE",
         isActive: true,
         isPremium: false,
-        categoryId: ac.id,
+        categoryId: categoryMap["REGULAR"],
+      },
+
+      // ================= A/C =================
+      {
+        name: "AC1",
+        capacity: 4,
+        status: "FREE",
+        isActive: true,
+        isPremium: true,
+        categoryId: categoryMap["A/C"],
+      },
+      {
+        name: "AC2",
+        capacity: 4,
+        status: "FREE",
+        isActive: true,
+        isPremium: true,
+        categoryId: categoryMap["A/C"],
+      },
+      {
+        name: "AC3",
+        capacity: 6,
+        status: "FREE",
+        isActive: true,
+        isPremium: true,
+        categoryId: categoryMap["A/C"],
+      },
+      {
+        name: "AC4",
+        capacity: 2,
+        status: "FREE",
+        isActive: true,
+        isPremium: false,
+        categoryId: categoryMap["A/C"],
+      },
+
+      // ================= BALCONY =================
+      {
+        name: "B1",
+        capacity: 4,
+        status: "FREE",
+        isActive: true,
+        isPremium: true,
+        categoryId: categoryMap["BALCONY"],
+      },
+      {
+        name: "B2",
+        capacity: 4,
+        status: "FREE",
+        isActive: true,
+        isPremium: false,
+        categoryId: categoryMap["BALCONY"],
+      },
+      {
+        name: "B3",
+        capacity: 6,
+        status: "FREE",
+        isActive: true,
+        isPremium: true,
+        categoryId: categoryMap["BALCONY"],
+      },
+      {
+        name: "B4",
+        capacity: 2,
+        status: "FREE",
+        isActive: true,
+        isPremium: false,
+        categoryId: categoryMap["BALCONY"],
+      },
+
+      // ================= SIDEWALK =================
+      {
+        name: "S1",
+        capacity: 4,
+        status: "FREE",
+        isActive: true,
+        isPremium: false,
+        categoryId: categoryMap["SIDEWALK"],
+      },
+      {
+        name: "S2",
+        capacity: 4,
+        status: "FREE",
+        isActive: true,
+        isPremium: false,
+        categoryId: categoryMap["SIDEWALK"],
+      },
+      {
+        name: "S3",
+        capacity: 6,
+        status: "FREE",
+        isActive: true,
+        isPremium: false,
+        categoryId: categoryMap["SIDEWALK"],
+      },
+      {
+        name: "S4",
+        capacity: 2,
+        status: "FREE",
+        isActive: true,
+        isPremium: false,
+        categoryId: categoryMap["SIDEWALK"],
       },
     ],
     skipDuplicates: true,

@@ -34,10 +34,56 @@ export async function createBillFromOrder(orderId: string) {
     throw new Error("No items in order");
   }
 
-  const subtotal = items.reduce(
+  const foodSubtotal = items.reduce(
     (sum, i) => sum + i.qty * i.price,
     0
   );
+
+  const standardParcel = await getSetting<{
+    enabled: boolean;
+    percent: number;
+  }>("standardParcel", {
+    enabled: false,
+    percent: 0,
+  });
+
+  let parcelCharge = 0;
+
+  if (
+    order.orderType === "QO" &&
+    order.qoType === "PARCEL" &&
+    standardParcel.enabled
+  ) {
+    parcelCharge = Math.round(
+      (foodSubtotal * standardParcel.percent) / 100
+    );
+  }
+
+  const standardServiceCharge = await getSetting<{
+    enabled: boolean;
+    percent: number;
+  }>("standardServiceCharge", {
+    enabled: false,
+    percent: 0,
+  });
+
+  let serviceCharge = 0;
+
+  if (
+    order.orderType === "DINE_IN" &&
+    order.tableNo &&
+    standardServiceCharge.enabled
+  ) {
+    const table = await prisma.table.findFirst({
+      where: { name: order.tableNo },
+    });
+
+    if (table?.isPremium) {
+      serviceCharge = Math.round(
+        (foodSubtotal * standardServiceCharge.percent) / 100
+      );
+    }
+  }
 
   const gst = await getSetting<GstSetting>("gst", {
     enabled: false,
@@ -46,24 +92,28 @@ export async function createBillFromOrder(orderId: string) {
     priceIncludesTax: false,
   });
 
+  const subtotal = foodSubtotal;
+
+  const taxableBase =
+    subtotal + parcelCharge + serviceCharge;
+
   let gstRate = 0;
   let gstAmount = 0;
-  let total = subtotal;
+  let total = taxableBase;
 
   if (gst.enabled) {
     gstRate = gst.rate;
 
     if (gst.priceIncludesTax) {
       const base = Math.round(
-        (subtotal * 100) / (100 + gstRate)
+        (taxableBase * 100) / (100 + gstRate)
       );
 
-      gstAmount = subtotal - base;
-      total = subtotal;
-    }
-    else {
+      gstAmount = taxableBase - base;
+      total = taxableBase;
+    } else {
       const result = applyGst(
-        subtotal,
+        taxableBase,
         gstRate,
         gst.rounding
       );
@@ -78,6 +128,8 @@ export async function createBillFromOrder(orderId: string) {
       data: {
         orderId,
         subtotal,
+        parcelCharge,
+        serviceCharge,
         gstRate,
         gstAmount,
         total,

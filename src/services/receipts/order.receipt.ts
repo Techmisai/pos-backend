@@ -26,6 +26,9 @@ export async function generateOrderReceipt(
         include: { menuItem: true },
       },
       bills: {
+        where: { status: { not: "CANCELLED" } },
+        orderBy: { createdAt: "desc" },
+        take: 1,
         include: { payments: true },
       },
     },
@@ -85,6 +88,7 @@ export function buildOrderInvoiceText(
       center(`${receipt.header} ${receipt.restaurantName}`)
     );
   }
+
   if (receipt.gstin) {
     lines.push(center(`GSTIN: ${receipt.gstin}`));
   }
@@ -95,17 +99,19 @@ export function buildOrderInvoiceText(
 
   /* ───── ORDER META ───── */
   lines.push(`Order: ${order.id.slice(-6)}`);
+
   if (order.orderType === "QO" && order.qoType) {
     lines.push(`Type: QO (${order.qoType})`);
-  }
-  else {
+  } else {
     lines.push(`Type: ${order.orderType}`);
   }
+
   if (order.tableNo) lines.push(`Table: ${order.tableNo}`);
   lines.push(`Status: ${order.status}`);
   lines.push(
     `Date: ${order.createdAt.toLocaleString()}`
   );
+
   lines.push("--------------------------------");
 
   /* ───── ITEMS ───── */
@@ -124,6 +130,14 @@ export function buildOrderInvoiceText(
   lines.push("--------------------------------");
   lines.push(`Subtotal: ${money(subtotal)}`);
 
+  if (bill && bill.parcelCharge > 0) {
+    lines.push(`Parcel: ${money(bill.parcelCharge)}`);
+  }
+
+  if (bill && bill.serviceCharge > 0) {
+    lines.push(`Service Charge: ${money(bill.serviceCharge)}`);
+  }
+
   /* ───── GST ───── */
   if (
     receipt.showGstBreakup &&
@@ -131,6 +145,7 @@ export function buildOrderInvoiceText(
     bill.gstRate > 0
   ) {
     const half = bill.gstAmount / 2;
+
     lines.push(
       `CGST (${bill.gstRate / 2}%): ${money(half)}`
     );
@@ -160,5 +175,6 @@ export function buildOrderInvoiceText(
   }
 
   lines.push("\n\n");
+
   return lines.join("\n");
 }

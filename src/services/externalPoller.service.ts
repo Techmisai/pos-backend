@@ -1,5 +1,6 @@
 import fetch from "node-fetch";
 import { createExternalOrder } from "./externalOrder.service";
+import { getSetting, getSystemSetting } from "./settings.service";
 
 type ExternalOrderItem = {
   externalItemId: string;
@@ -16,7 +17,16 @@ type ExternalOrderPayload = {
 const SERVER_URL = process.env.SYNC_SERVER_URL!;
 const SYNC_API_KEY = process.env.SYNC_API_KEY!;
 
+export async function isSyncEnabled(): Promise<boolean> {
+  const system = await getSystemSetting();
+  return system.syncEnabled;
+}
+
 export async function pollExternalOrders(): Promise<void> {
+  if (!(await isSyncEnabled())) {
+    return;
+  }
+
   try {
     const res = await fetch(
       `${SERVER_URL}/sync/external/orders/pending`,

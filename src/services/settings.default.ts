@@ -33,6 +33,16 @@ export const SETTINGS_DEFAULTS = {
     enabled: true,
   },
 
+  standardParcel: {
+    enabled: false,
+    percent: 5,
+  },
+
+  standardServiceCharge: {
+    enabled: false,
+    percent: 5,
+  },
+
   qoType: 1,
   parcelPriceInclusive: true,
   premiumPriceInclusive: true,

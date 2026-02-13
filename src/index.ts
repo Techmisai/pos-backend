@@ -175,9 +175,30 @@ app.patch("/settings/:key", async (req, res) => {
     return res.status(400).json({ error: "Unknown setting key" });
   }
 
-  const normalized = normalizeSetting(key, req.body.value);
+  const incomingValue = req.body.value ?? SETTINGS_DEFAULTS[key];
 
-  const updated = await updateSetting(key, normalized ?? SETTINGS_DEFAULTS[key]);
+  if (key === "standardParcel") {
+    const sp = incomingValue as {
+      enabled: boolean;
+      percent: number;
+    };
+
+    if (sp?.enabled === true) {
+      await updateSetting("parcelPriceInclusive", false);
+    }
+  }
+
+  if (key === "parcelPriceInclusive") {
+    if (incomingValue === true) {
+      await updateSetting("standardParcel", {
+        enabled: false,
+        percent: 0,
+      });
+    }
+  }
+
+  const updated = await updateSetting(key, incomingValue);
+
   res.json(updated.value);
 });
 

@@ -108,6 +108,8 @@ model Bill {
   orderId String
 
   subtotal  Int // sum(qty * price)
+  parcelCharge Int @default(0)
+  serviceCharge  Int @default(0)
   gstRate   Int // percentage (eg: 5, 12, 18)
   gstAmount Int // calculated & stored
   total     Int // subtotal + gstAmount

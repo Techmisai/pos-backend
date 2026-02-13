@@ -1,6 +1,11 @@
 import { JsonValue } from "@prisma/client/runtime/library";
+import { SettingKey } from "../services/settings.default";
 
-export function normalizeSetting(key: string, value: any): JsonValue {
+export function normalizeSetting(
+  key: SettingKey,
+  value: any
+): JsonValue {
+
   if (key === "system") {
     return {
       kitchenEnabled: !!value.kitchenEnabled,
@@ -26,6 +31,20 @@ export function normalizeSetting(key: string, value: any): JsonValue {
   if (key === "autoCancel") {
     return {
       afterHours: Number(value.afterHours) || 10,
+    };
+  }
+
+  if (key === "standardParcel") {
+    return {
+      enabled: !!value.enabled,
+      percent: Number(value.percent ?? 0),
+    };
+  }
+
+  if (key === "standardServiceCharge") {
+    return {
+      enabled: !!value.enabled,
+      percent: Number(value.percent ?? 0),
     };
   }
 
