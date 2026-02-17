@@ -15,6 +15,14 @@ export async function getOrderWithBill(orderId: string) {
         where: { status: { not: "CANCELLED" } },
         orderBy: { createdAt: "desc" },
         take: 1,
+        include: {
+          addons: {
+            include: {
+              type: true,
+            },
+          },
+          payments: true,
+        },
       },
     },
   });

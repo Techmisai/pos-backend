@@ -36,11 +36,13 @@ export const SETTINGS_DEFAULTS = {
   standardParcel: {
     enabled: false,
     percent: 5,
+    minimum: 10,
   },
 
   standardServiceCharge: {
     enabled: false,
     percent: 5,
+    minimum: 25,
   },
 
   qoType: 1,

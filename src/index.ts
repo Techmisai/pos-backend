@@ -38,6 +38,9 @@ import { getCurrentUserId } from "./middlewares/requestContext.middleware";
 import { pushOutbox } from "./sync/outbox";
 import { getOrderHistoryForRefunds, refundOrder } from "./services/refund.service";
 import { normalizeSetting } from "./utils/normalizeSetting";
+import { addAddonToBill, removeAddonFromBill, setAddonQuantity } from "./services/billAddon.service";
+import { createAddonType, deleteAddonType, getAddonTypes, getAllAddonTypes, reorderAddonTypes, updateAddonType } from "./services/addonType.service";
+import { recalculateBill } from "./services/recalculateBill.service";
 
 const app = express();
 const PORT = 3000;
@@ -181,6 +184,7 @@ app.patch("/settings/:key", async (req, res) => {
     const sp = incomingValue as {
       enabled: boolean;
       percent: number;
+      minimum: number;
     };
 
     if (sp?.enabled === true) {
@@ -193,6 +197,7 @@ app.patch("/settings/:key", async (req, res) => {
       await updateSetting("standardParcel", {
         enabled: false,
         percent: 0,
+        minimum: 0,
       });
     }
   }
@@ -456,15 +461,23 @@ app.get("/orders/by-table/:tableNo", async (req, res) => {
 app.get("/orders/:orderId/bill", async (req, res) => {
   const { orderId } = req.params;
 
-  const bill = await prisma.bill.findFirst({
-    where: {
-      orderId,
-      status: { not: "CANCELLED" },
-    },
-    orderBy: { createdAt: "desc" },
-  });
+  try {
+    const bill = await prisma.bill.findFirst({
+      where: {
+        orderId,
+        status: { not: "CANCELLED" },
+      },
+      orderBy: { createdAt: "desc" },
+    });
 
-  res.json(bill);
+    if (!bill) return res.json(null);
+
+    const recalculated = await recalculateBill(bill.id);
+
+    res.json(recalculated);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 app.post("/orders/:orderId/cancel", async (req, res) => {
@@ -585,6 +598,157 @@ app.post("/bills/:billId/cancel", async (req, res) => {
   try {
     const b = await cancelBill(billId, reason);
     res.json(b);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ───── BILL ADDON MANAGEMENT ─────
+
+app.post("/bills/:billId/addons", async (req, res) => {
+  const { billId } = req.params;
+  const { typeId } = req.body;
+
+  try {
+    const bill = await addAddonToBill(billId, typeId);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/bills/addons/:addonId", async (req, res) => {
+  const { addonId } = req.params;
+
+  try {
+    const bill = await removeAddonFromBill(addonId);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/bills/addons/:addonId", async (req, res) => {
+  const { addonId } = req.params;
+  const { quantity } = req.body;
+
+  try {
+    const bill = await setAddonQuantity(addonId, quantity);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/bills/:billId/addons", async (req, res) => {
+  const { billId } = req.params;
+  const { typeId, delta } = req.body;
+
+  try {
+    if (!typeId || typeof delta !== "number") {
+      return res.status(400).json({ error: "typeId and delta required" });
+    }
+
+    const existing = await prisma.billAddon.findFirst({
+      where: { billId, typeId },
+    });
+
+    if (!existing && delta < 0) {
+      return res.json({ ok: true });
+    }
+
+    if (!existing && delta > 0) {
+      const type = await prisma.addonType.findUnique({
+        where: { id: typeId },
+      });
+      if (!type) throw new Error("Addon type not found");
+
+      await prisma.billAddon.create({
+        data: {
+          billId,
+          typeId,
+          quantity: 1,
+          amount: type.amount,
+        },
+      });
+    }
+
+    if (existing) {
+      const newQty = existing.quantity + delta;
+
+      if (newQty <= 0) {
+        await prisma.billAddon.delete({
+          where: { id: existing.id },
+        });
+      } else {
+        await prisma.billAddon.update({
+          where: { id: existing.id },
+          data: { quantity: newQty },
+        });
+      }
+    }
+
+    const updated = await recalculateBill(billId);
+    res.json(updated);
+
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ───── ADDON TYPES MANAGEMENT ─────
+
+app.get("/addon-types", async (_req, res) => {
+  try {
+    const list = await getAddonTypes();
+    res.json(list);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get("/addon-types/all", async (_req, res) => {
+  try {
+    const list = await getAllAddonTypes();
+    res.json(list);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/addon-types", async (req, res) => {
+  try {
+    const { name, amount } = req.body;
+
+    const addon = await createAddonType(name, Number(amount));
+    res.json(addon);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/addon-types/reorder", async (req, res) => {
+  try {
+    await reorderAddonTypes(req.body);
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/addon-types/:id", async (req, res) => {
+  try {
+    const addon = await updateAddonType(req.params.id, req.body);
+    res.json(addon);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/addon-types/:id", async (req, res) => {
+  try {
+    await deleteAddonType(req.params.id);
+    res.json({ success: true });
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }

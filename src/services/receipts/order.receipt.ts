@@ -29,7 +29,12 @@ export async function generateOrderReceipt(
         where: { status: { not: "CANCELLED" } },
         orderBy: { createdAt: "desc" },
         take: 1,
-        include: { payments: true },
+        include: {
+          payments: true,
+          addons: {
+            include: { type: true }
+          }
+        }
       },
     },
   });
@@ -73,7 +78,14 @@ function center(text: string, width = 32): string {
 export function buildOrderInvoiceText(
   order: Order & {
     items: (OrderItem & { menuItem: MenuItem })[];
-    bills: (Bill & { payments: Payment[] })[];
+    bills: (Bill & {
+      payments: Payment[];
+      addons: {
+        quantity: number;
+        amount: number;
+        type: { name: string };
+      }[];
+    })[];
   },
   receipt: ReceiptSetting
 ) {
@@ -138,35 +150,48 @@ export function buildOrderInvoiceText(
     lines.push(`Service Charge: ${money(bill.serviceCharge)}`);
   }
 
-  /* ───── GST ───── */
-  if (
-    receipt.showGstBreakup &&
-    bill &&
-    bill.gstRate > 0
-  ) {
-    const half = bill.gstAmount / 2;
+  /* ───── ADDONS ───── */
 
-    lines.push(
-      `CGST (${bill.gstRate / 2}%): ${money(half)}`
-    );
-    lines.push(
-      `SGST (${bill.gstRate / 2}%): ${money(half)}`
-    );
+  let addonTotal = 0;
+
+  if (bill && bill.addons?.length) {
+    lines.push("--------------------------------");
+    lines.push("Addons:");
+
+    for (const a of bill.addons) {
+      const total = a.quantity * a.amount;
+      addonTotal += total;
+      lines.push(`${a.type.name} x${a.quantity}  ${money(total)}`);
+    }
   }
 
-  /* ───── TOTAL ───── */
+  const parcel = bill?.parcelCharge ?? 0;
+  const service = bill?.serviceCharge ?? 0;
+
+  const taxable = subtotal + parcel + service + addonTotal;
+
+  if (bill && receipt.showGstBreakup && bill.gstRate > 0) {
+    lines.push("--------------------------------");
+    lines.push(`Taxable Amount: ${money(taxable)}`);
+
+    const half = bill.gstAmount / 2;
+
+    lines.push(`CGST (${bill.gstRate / 2}%): ${money(half)}`);
+    lines.push(`SGST (${bill.gstRate / 2}%): ${money(half)}`);
+  }
+
   if (bill) {
     lines.push("--------------------------------");
     lines.push(`TOTAL: ${money(bill.total)}`);
   }
 
   /* ───── PAYMENTS ───── */
-  if (bill?.payments.length) {
-    lines.push("--------------------------------");
-    bill.payments.forEach((p) => {
-      lines.push(`${p.mode}: ${money(p.amount)}`);
-    });
-  }
+  // if (bill?.payments.length) {
+  //   lines.push("--------------------------------");
+  //   bill.payments.forEach((p) => {
+  //     lines.push(`${p.mode}: ${money(p.amount)}`);
+  //   });
+  // }
 
   lines.push("--------------------------------");
 

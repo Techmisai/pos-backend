@@ -5,22 +5,39 @@ export type GstSetting = {
   priceIncludesTax: boolean;
 };
 
-export function applyGst(
-  subTotal: number,
-  rate: number,
-  rounding: "ROUND" | "FLOOR" | "CEIL"
-) {
-  const raw = (subTotal * rate) / 100;
+export type GstMode = "EXCLUSIVE" | "INCLUSIVE";
 
-  const gst =
+export function applyGst(
+  amount: number,
+  rate: number,
+  rounding: "ROUND" | "FLOOR" | "CEIL",
+  mode: GstMode
+) {
+  const round = (val: number) =>
     rounding === "FLOOR"
-      ? Math.floor(raw)
+      ? Math.floor(val)
       : rounding === "CEIL"
-      ? Math.ceil(raw)
-      : Math.round(raw);
+      ? Math.ceil(val)
+      : Math.round(val);
+
+  if (mode === "EXCLUSIVE") {
+    const rawGst = (amount * rate) / 100;
+    const gst = round(rawGst);
+
+    return {
+      taxableAmount: amount,
+      gstAmount: gst,
+      total: amount + gst,
+    };
+  }
+
+  const baseRaw = (amount * 100) / (100 + rate);
+  const base = round(baseRaw);
+  const gst = amount - base;
 
   return {
+    taxableAmount: base,
     gstAmount: gst,
-    total: subTotal + gst,
+    total: amount,
   };
 }

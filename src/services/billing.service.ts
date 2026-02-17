@@ -1,8 +1,7 @@
 import { prisma } from "../db/prisma";
 import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 import { pushOutbox } from "../sync/outbox";
-import { applyGst } from "../utils/gstCalculate";
-import { getSetting, GstSetting } from "./settings.service";
+import { calculateBillAmounts } from "./calculateBillAmounts";
 
 export async function createBillFromOrder(orderId: string) {
   const order = await prisma.order.findUnique({
@@ -22,117 +21,30 @@ export async function createBillFromOrder(orderId: string) {
     },
   });
 
-  if (existing) {
-    throw new Error("Active bill already exists for this order");
-  }
+  if (existing) throw new Error("Active bill already exists for this order");
 
   const items = await prisma.orderItem.findMany({
     where: { orderId },
   });
 
-  if (items.length === 0) {
-    throw new Error("No items in order");
-  }
+  if (items.length === 0) throw new Error("No items in order");
 
-  const foodSubtotal = items.reduce(
-    (sum, i) => sum + i.qty * i.price,
-    0
-  );
-
-  const standardParcel = await getSetting<{
-    enabled: boolean;
-    percent: number;
-  }>("standardParcel", {
-    enabled: false,
-    percent: 0,
+  const amounts = await calculateBillAmounts({
+    order,
+    items,
+    addonTotal: 0,
   });
-
-  let parcelCharge = 0;
-
-  if (
-    order.orderType === "QO" &&
-    order.qoType === "PARCEL" &&
-    standardParcel.enabled
-  ) {
-    parcelCharge = Math.round(
-      (foodSubtotal * standardParcel.percent) / 100
-    );
-  }
-
-  const standardServiceCharge = await getSetting<{
-    enabled: boolean;
-    percent: number;
-  }>("standardServiceCharge", {
-    enabled: false,
-    percent: 0,
-  });
-
-  let serviceCharge = 0;
-
-  if (
-    order.orderType === "DINE_IN" &&
-    order.tableNo &&
-    standardServiceCharge.enabled
-  ) {
-    const table = await prisma.table.findFirst({
-      where: { name: order.tableNo },
-    });
-
-    if (table?.isPremium) {
-      serviceCharge = Math.round(
-        (foodSubtotal * standardServiceCharge.percent) / 100
-      );
-    }
-  }
-
-  const gst = await getSetting<GstSetting>("gst", {
-    enabled: false,
-    rate: 0,
-    rounding: "ROUND",
-    priceIncludesTax: false,
-  });
-
-  const subtotal = foodSubtotal;
-
-  const taxableBase =
-    subtotal + parcelCharge + serviceCharge;
-
-  let gstRate = 0;
-  let gstAmount = 0;
-  let total = taxableBase;
-
-  if (gst.enabled) {
-    gstRate = gst.rate;
-
-    if (gst.priceIncludesTax) {
-      const base = Math.round(
-        (taxableBase * 100) / (100 + gstRate)
-      );
-
-      gstAmount = taxableBase - base;
-      total = taxableBase;
-    } else {
-      const result = applyGst(
-        taxableBase,
-        gstRate,
-        gst.rounding
-      );
-
-      gstAmount = result.gstAmount;
-      total = result.total;
-    }
-  }
 
   const bill = await prisma.$transaction(async (tx) => {
     const created = await tx.bill.create({
       data: {
         orderId,
-        subtotal,
-        parcelCharge,
-        serviceCharge,
-        gstRate,
-        gstAmount,
-        total,
+        subtotal: amounts.subtotal,
+        parcelCharge: amounts.parcelCharge,
+        serviceCharge: amounts.serviceCharge,
+        gstRate: amounts.gstRate,
+        gstAmount: amounts.gstAmount,
+        total: amounts.total,
         status: "UNPAID",
       },
     });

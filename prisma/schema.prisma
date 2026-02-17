@@ -120,6 +120,7 @@ model Bill {
   order    Order     @relation(fields: [orderId], references: [id])
   payments Payment[]
   refunds  Refund[]
+  addons BillAddon[]
 
   @@index([orderId])
 }
@@ -230,6 +231,32 @@ model Setting {
   key       String   @id
   value     Json
   updatedAt DateTime @updatedAt
+}
+
+model AddonType {
+  id        String   @id @default(cuid())
+  name      String
+  amount    Int      // fixed rupees
+  isActive  Boolean  @default(true)
+  isDeleted Boolean  @default(false)
+  sortOrder Int      @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  billAddons BillAddon[]
+}
+
+model BillAddon {
+  id        String   @id @default(cuid())
+  billId    String
+  typeId    String
+
+  quantity  Int      @default(1)
+  amount    Int      // snapshot price
+
+  bill Bill @relation(fields: [billId], references: [id], onDelete: Cascade)
+  type AddonType @relation(fields: [typeId], references: [id])
 }
 
 model ExternalMenuMap {

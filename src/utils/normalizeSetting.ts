@@ -38,6 +38,7 @@ export function normalizeSetting(
     return {
       enabled: !!value.enabled,
       percent: Number(value.percent ?? 0),
+      minimum: Number(value.minimum ?? 0),
     };
   }
 
@@ -45,6 +46,7 @@ export function normalizeSetting(
     return {
       enabled: !!value.enabled,
       percent: Number(value.percent ?? 0),
+      minimum: Number(value.minimum ?? 0),
     };
   }
 

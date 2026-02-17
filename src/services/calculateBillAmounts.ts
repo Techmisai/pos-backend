@@ -1,0 +1,105 @@
+import { prisma } from "../db/prisma";
+import { applyGst } from "../utils/gstCalculate";
+import { getSetting, GstSetting } from "./settings.service";
+
+
+type CalcInput = {
+  order: any;
+  items: { qty: number; price: number }[];
+  addonTotal?: number;
+};
+
+export async function calculateBillAmounts({
+  order,
+  items,
+  addonTotal = 0,
+}: CalcInput) {
+  const itemsSubtotal = items.reduce((sum, i) => sum + i.qty * i.price, 0);
+  const subtotal = itemsSubtotal + addonTotal;
+
+  const standardParcel = await getSetting<{
+    enabled: boolean;
+    percent: number;
+    minimum: number;
+  }>("standardParcel", { enabled: false, percent: 0, minimum: 0 });
+
+  let parcelCharge = 0;
+
+  if (
+    order.orderType === "QO" &&
+    order.qoType === "PARCEL" &&
+    standardParcel.enabled
+  ) {
+    const percentAmount = (subtotal * standardParcel.percent) / 100;
+
+    parcelCharge =
+      standardParcel.minimum === 0
+        ? percentAmount
+        : percentAmount <= standardParcel.minimum
+        ? standardParcel.minimum
+        : Math.round(percentAmount);
+  }
+
+  const standardServiceCharge = await getSetting<{
+    enabled: boolean;
+    percent: number;
+    minimum: number;
+  }>("standardServiceCharge", { enabled: false, percent: 0, minimum: 0 });
+
+  let serviceCharge = 0;
+
+  if (order.orderType === "DINE_IN" && order.tableNo && standardServiceCharge.enabled) {
+    const table = await prisma.table.findFirst({
+      where: { name: order.tableNo },
+    });
+
+    if (table?.isPremium) {
+      const percentAmount = (subtotal * standardServiceCharge.percent) / 100;
+
+      serviceCharge =
+        standardServiceCharge.minimum === 0
+          ? percentAmount
+          : percentAmount <= standardServiceCharge.minimum
+          ? standardServiceCharge.minimum
+          : Math.round(percentAmount);
+    }
+  }
+
+  const gst = await getSetting<GstSetting>("gst", {
+    enabled: false,
+    rate: 0,
+    rounding: "ROUND",
+    priceIncludesTax: false,
+  });
+
+  const gstBase = subtotal + parcelCharge;
+
+  const payableBase = gstBase + serviceCharge;
+
+  let gstRate = 0;
+  let gstAmount = 0;
+  let total = payableBase;
+
+  if (gst.enabled) {
+    gstRate = gst.rate;
+
+    const result = applyGst(
+      gstBase,
+      gstRate,
+      gst.rounding,
+      gst.priceIncludesTax ? "INCLUSIVE" : "EXCLUSIVE"
+    );
+
+    gstAmount = result.gstAmount;
+    total = result.total + serviceCharge;
+  }
+
+  return {
+    subtotal,
+    parcelCharge,
+    serviceCharge,
+    gstRate,
+    gstAmount,
+    total,
+  };
+}
