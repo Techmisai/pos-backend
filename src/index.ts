@@ -529,6 +529,11 @@ app.get("/orders/today", async (_req, res) => {
 
   const sorted = [...todayOrders, ...yesterdayOrders];
 
+  /*
+  ─────────────────────────────────────────────
+  SEQUENCE COUNTER LOGIC DISABLED
+  ─────────────────────────────────────────────
+
   const todayCounters: Record<string, number> = {
     DINE_IN: 0,
     QO: 0,
@@ -558,6 +563,9 @@ app.get("/orders/today", async (_req, res) => {
   });
 
   res.json(result);
+  */
+
+  res.json(sorted);
 });
 
 // ───── BILL MANAGEMENT ─────

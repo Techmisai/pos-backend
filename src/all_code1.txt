@@ -1,0 +1,6115 @@
+export const USER_ROLES = {
+  CASHIER_MANAGER: "cashier_manager",
+  OWNER: "owner",
+  CAPTAIN: "captain",
+  KITCHEN_USER: "kitchenUser",
+} as const;
+
+export type UserRole =
+  typeof USER_ROLES[keyof typeof USER_ROLES];
+
+export const ORDER_TYPES = {
+  DINE_IN: "DINE_IN",
+  QO: "QO",
+  DELIVERY: "DELIVERY",
+} as const;
+
+export const ORDER_STATUS = {
+  CREATED: "CREATED",
+  PREPARING: "PREPARING",
+  READY: "READY",
+  BILLING: "BILLING",
+  COMPLETED: "COMPLETED",
+  CANCELLED: "CANCELLED",
+} as const;
+
+export const SESSIONS = {
+  BREAKFAST: "BREAKFAST",
+  LUNCH: "LUNCH",
+  DINNER: "DINNER",
+} as const;
+import "dotenv/config";
+import { PrismaClient } from "@prisma/client";
+
+export const prisma = new PrismaClient();
+import { prisma } from "../db/prisma";
+
+export async function assertPosEditableOrder(orderId: string) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    select: { source: true, status: true },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  if (order.source !== "POS") {
+    throw new Error("External orders cannot be modified from POS");
+  }
+
+  if (["COMPLETED", "CANCELLED"].includes(order.status)) {
+    throw new Error("Order already closed");
+  }
+}
+export function requireUser() {
+  return (req: any, res: any, next: any) => {
+    if (!req.user) {
+      return res.status(401).json({
+        error: "User not logged in",
+      });
+    }
+
+    next();
+  };
+}
+import { prisma } from "../db/prisma";
+import { getSetting } from "../services/settings.service";
+import { cancelOrder } from "../services/cancel.service";
+import { pushOutbox } from "../sync/outbox";
+
+const SYSTEM_USER_ID: string | null = null;
+const DEFAULT_AFTER_HOURS = 10;
+
+export async function autoCancelStaleOrders() {
+
+  const raw = await getSetting("autoCancel", {
+    afterHours: DEFAULT_AFTER_HOURS,
+  });
+
+  const afterHours =
+    typeof raw?.afterHours === "number" && raw.afterHours > 0
+      ? raw.afterHours
+      : DEFAULT_AFTER_HOURS;
+
+  const cutoff = new Date(
+    Date.now() - afterHours * 60 * 60 * 1000
+  );
+
+  const orders = await prisma.order.findMany({
+    where: {
+      createdAt: { lt: cutoff },
+      status: { notIn: ["COMPLETED", "CANCELLED"] },
+    },
+    select: { id: true },
+  });
+
+  if (orders.length === 0) {
+    return;
+  }
+
+  for (const order of orders) {
+    try {
+      const cancelledOrder = await cancelOrder(
+        order.id,
+        `AUTO_CANCEL_AFTER_${afterHours}H`,
+        {
+          system: true,
+          performedByUserId: SYSTEM_USER_ID,
+        }
+      );
+
+      await prisma.auditLog.create({
+        data: {
+          action: "AUTO_CANCEL_ORDER",
+          entityId: order.id,
+          reason: `Auto-cancel after ${afterHours}h inactivity`,
+          performedByUserId: SYSTEM_USER_ID,
+        },
+      });
+
+      await pushOutbox({
+        entityType: "ORDER",
+        entityId: order.id,
+        action: "AUTO_CANCEL",
+        payload: cancelledOrder,
+      });
+    }
+    catch (err) {
+      console.error(
+        `[AUTO-CANCEL] FAILED for order ${order.id}`,
+        err
+      );
+    }
+  }
+}
+
+const KITCHEN_STALE_MS = 12 * 60 * 60 * 1000;
+
+export async function autoCancelStaleKitchenTickets() {
+  const cutoff = new Date(Date.now() - KITCHEN_STALE_MS);
+
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: {
+      createdAt: { lt: cutoff },
+      status: "OPEN",
+    },
+    select: { id: true },
+  });
+
+  if (tickets.length === 0) return;
+
+  for (const ticket of tickets) {
+    try {
+      await prisma.kitchenItem.updateMany({
+        where: {
+          kitchenId: ticket.id,
+          status: { notIn: ["DONE", "CANCELLED"] },
+        },
+        data: { status: "CANCELLED" },
+      });
+
+      const cancelledTicket = await prisma.kitchenTicket.update({
+        where: { id: ticket.id },
+        data: { status: "CANCELLED" },
+      });
+
+      await prisma.auditLog.create({
+        data: {
+          action: "AUTO_CANCEL_KITCHEN_TICKET",
+          entityId: ticket.id,
+          reason: "Auto-cancel after 12h inactivity",
+          performedByUserId: SYSTEM_USER_ID,
+        },
+      });
+
+      await pushOutbox({
+        entityType: "KITCHEN_TICKET",
+        entityId: ticket.id,
+        action: "AUTO_CANCEL",
+        payload: cancelledTicket,
+      });
+    }
+    catch (err) {
+      console.error(
+        "[AUTO-CANCEL] Failed to cancel kitchen ticket",
+        ticket.id,
+        err
+      );
+    }
+  }
+}
+import { NextFunction, Request, Response } from "express";
+import { getSetting } from "../services/settings.service";
+
+const allowedPrefixes = [
+  "/health",
+  "/dashboard",
+  "/reports",
+  "/settings",
+  "/sync",
+  "/swagger",
+];
+
+export async function posLockGuard(
+  req: Request,
+  res: Response,
+  next: NextFunction
+) {
+  const path = req.path;
+
+  if (allowedPrefixes.some(p => path.startsWith(p))) {
+    return next();
+  }
+
+  const system = await getSetting("system", {
+    kitchenEnabled: true,
+    syncEnabled: true,
+    posLocked: false,
+    lockReason: null,
+  });
+
+  if (system.posLocked) {
+    return res.status(423).json({
+      error: "POS is locked by admin",
+      reason: system.lockReason,
+    });
+  }
+
+  next();
+}
+import { AsyncLocalStorage } from "async_hooks";
+
+type RequestContext = {
+  userId?: string;
+};
+
+export const requestContext = new AsyncLocalStorage<RequestContext>();
+
+export function getCurrentUserId(): string | null {
+  const store = requestContext.getStore();
+  return store?.userId ?? null;
+}
+import { Request, Response, NextFunction } from "express";
+import { prisma } from "../db/prisma";
+import { requestContext } from "./requestContext.middleware";
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: any;
+    }
+  }
+}
+
+export async function attachUser(req: Request, res: Response, next: NextFunction) {
+  const userId = req.header("x-user-id");
+
+  if (!userId) {
+    req.user = null;
+    return next();
+  }
+
+  const user = await prisma.user.findFirst({
+    where: {
+      id: userId,
+      isActive: true,
+      isDeleted: false,
+    },
+  });
+
+  if (!user) {
+    return res.status(401).json({ error: "Invalid user" });
+  }
+
+  req.user = user;
+
+  requestContext.run({ userId: user.id }, () => {
+    next();
+  });
+}
+import { Bill, OrderItem, MenuItem } from "@prisma/client";
+import { prisma } from "../../db/prisma";
+import { Response } from "express";
+import {
+  getSetting,
+  ReceiptSetting,
+} from "../../services/settings.service";
+import { SETTINGS_DEFAULTS } from "../settings.default";
+
+/* =========================
+   HTTP HANDLER
+========================= */
+export async function generateBillingReceipt(
+  billId: string,
+  res: Response
+): Promise<void> {
+  const bill = await prisma.bill.findUnique({
+    where: { id: billId },
+    include: {
+      order: {
+        include: {
+          items: {
+            include: {
+              menuItem: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (!bill) {
+    res.status(404).json({ error: "Bill not found" });
+    return;
+  }
+
+  const receipt = await getSetting<ReceiptSetting>(
+    "receipt",
+    SETTINGS_DEFAULTS.receipt
+  );
+
+  const text = buildThermalReceipt(bill, receipt);
+
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("X-Receipt-Type", "BILLING");
+  res.send(text);
+}
+
+/* =========================
+   RECEIPT BUILDER
+========================= */
+export function buildThermalReceipt(
+  bill: Bill & {
+    order: {
+      items: (OrderItem & {
+        menuItem: MenuItem;
+      })[];
+    };
+  },
+  receipt: ReceiptSetting
+) {
+  const WIDTH = 32;
+  const lines: string[] = [];
+
+  /* ---------- HEADER ---------- */
+  if (receipt.restaurantName)
+    lines.push(center(receipt.restaurantName, WIDTH));
+
+  lines.push("-".repeat(WIDTH));
+  lines.push(`Order: ${bill.orderId.slice(-6)}`);
+  lines.push(`Bill: ${bill.id.slice(-6)}`);
+  lines.push(`Date: ${bill.createdAt.toLocaleString()}`);
+  lines.push("-".repeat(WIDTH));
+
+  /* ---------- ITEMS ---------- */
+  for (const item of bill.order.items) {
+    const label = `  * ${item.menuItem.name} x  ${item.qty}`;
+
+    // Fits in one line
+    if (label.length <= WIDTH) {
+      lines.push(label);
+    }
+    else {
+      wrapText(item.menuItem.name, WIDTH).forEach(l =>
+        lines.push(l)
+      );
+      lines.push(`x${item.qty}`);
+    }
+  }
+
+  lines.push("-".repeat(WIDTH));
+
+  lines.push("\n\n");
+  return lines.join("\n");
+}
+
+/* =========================
+   HELPERS
+========================= */
+function center(text: string, width = 32) {
+  const pad = Math.max(
+    0,
+    Math.floor((width - text.length) / 2)
+  );
+  return " ".repeat(pad) + text;
+}
+
+function wrapText(text: string, width: number) {
+  const lines: string[] = [];
+  let current = "";
+
+  for (const word of text.split(" ")) {
+    if ((current + word).length > width) {
+      lines.push(current.trimEnd());
+      current = word + " ";
+    } else {
+      current += word + " ";
+    }
+  }
+
+  if (current.trim()) lines.push(current.trimEnd());
+  return lines;
+}
+import { prisma } from "../../db/prisma";
+import { Response } from "express";
+import {
+  Order,
+  OrderItem,
+  MenuItem,
+  Bill,
+  Payment,
+} from "@prisma/client";
+import {
+  getSetting,
+  ReceiptSetting,
+} from "../settings.service";
+import { SETTINGS_DEFAULTS } from "../settings.default";
+
+/* ───────── CONTROLLER ───────── */
+
+export async function generateOrderReceipt(
+  orderId: string,
+  res: Response
+): Promise<void> {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: {
+      items: {
+        include: { menuItem: true },
+      },
+      bills: {
+        where: { status: { not: "CANCELLED" } },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+        include: {
+          payments: true,
+          addons: {
+            include: { type: true }
+          }
+        }
+      },
+    },
+  });
+
+  if (!order) {
+    res.status(404).json({ error: "Order not found" });
+    return;
+  }
+
+  if (order.status !== "COMPLETED") {
+    res.status(400).json({
+      error: "Receipt can be generated only for completed orders",
+    });
+    return;
+  }
+
+  const receipt = await getSetting<ReceiptSetting>(
+    "receipt",
+    SETTINGS_DEFAULTS.receipt
+  );
+
+  const text = buildOrderInvoiceText(order, receipt);
+
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("X-Receipt-Type", "ORDER");
+  res.send(text);
+}
+
+/* ───────── HELPERS ───────── */
+
+function center(text: string, width = 32): string {
+  const padding = Math.max(
+    0,
+    Math.floor((width - text.length) / 2)
+  );
+  return " ".repeat(padding) + text;
+}
+
+/* ───────── BUILDER ───────── */
+
+export function buildOrderInvoiceText(
+  order: Order & {
+    items: (OrderItem & { menuItem: MenuItem })[];
+    bills: (Bill & {
+      payments: Payment[];
+      addons: {
+        quantity: number;
+        amount: number;
+        type: { name: string };
+      }[];
+    })[];
+  },
+  receipt: ReceiptSetting
+) {
+  const money = (v: number) => `₹${v.toFixed(2)}`;
+  const bill = order.bills[0] ?? null;
+
+  const lines: string[] = [];
+
+  /* ───── HEADER ───── */
+  if (receipt.header) {
+    lines.push(
+      center(`${receipt.header} ${receipt.restaurantName}`)
+    );
+  }
+
+  if (receipt.gstin) {
+    lines.push(center(`GSTIN: ${receipt.gstin}`));
+  }
+
+  lines.push("--------------------------------");
+  lines.push(center("ORDER INVOICE"));
+  lines.push("--------------------------------");
+
+  /* ───── ORDER META ───── */
+  lines.push(`Order: ${order.id.slice(-6)}`);
+
+  if (order.orderType === "QO" && order.qoType) {
+    lines.push(`Type: QO (${order.qoType})`);
+  } else {
+    lines.push(`Type: ${order.orderType}`);
+  }
+
+  if (order.tableNo) lines.push(`Table: ${order.tableNo}`);
+  lines.push(`Status: ${order.status}`);
+  lines.push(
+    `Date: ${order.createdAt.toLocaleString()}`
+  );
+
+  lines.push("--------------------------------");
+
+  /* ───── ITEMS ───── */
+  let subtotal = 0;
+
+  order.items.forEach((i) => {
+    const total = i.qty * i.price;
+    subtotal += total;
+
+    lines.push(i.menuItem.name);
+    lines.push(
+      `  ${i.qty} x ${money(i.price)} = ${money(total)}`
+    );
+  });
+
+  lines.push("--------------------------------");
+  lines.push(`Subtotal: ${money(subtotal)}`);
+
+  if (bill && bill.parcelCharge > 0) {
+    lines.push(`Parcel: ${money(bill.parcelCharge)}`);
+  }
+
+  if (bill && bill.serviceCharge > 0) {
+    lines.push(`Service Charge: ${money(bill.serviceCharge)}`);
+  }
+
+  /* ───── ADDONS ───── */
+
+  let addonTotal = 0;
+
+  if (bill && bill.addons?.length) {
+    lines.push("--------------------------------");
+    lines.push("Addons:");
+
+    for (const a of bill.addons) {
+      const total = a.quantity * a.amount;
+      addonTotal += total;
+      lines.push(`${a.type.name} x${a.quantity}  ${money(total)}`);
+    }
+  }
+
+  const parcel = bill?.parcelCharge ?? 0;
+  const service = bill?.serviceCharge ?? 0;
+
+  const taxable = subtotal + parcel + service + addonTotal;
+
+  if (bill && receipt.showGstBreakup && bill.gstRate > 0) {
+    lines.push("--------------------------------");
+    lines.push(`Taxable Amount: ${money(taxable)}`);
+
+    const half = bill.gstAmount / 2;
+
+    lines.push(`CGST (${bill.gstRate / 2}%): ${money(half)}`);
+    lines.push(`SGST (${bill.gstRate / 2}%): ${money(half)}`);
+  }
+
+  if (bill) {
+    lines.push("--------------------------------");
+    lines.push(`TOTAL: ${money(bill.total)}`);
+  }
+
+  /* ───── PAYMENTS ───── */
+  // if (bill?.payments.length) {
+  //   lines.push("--------------------------------");
+  //   bill.payments.forEach((p) => {
+  //     lines.push(`${p.mode}: ${money(p.amount)}`);
+  //   });
+  // }
+
+  lines.push("--------------------------------");
+
+  if (receipt.footer) {
+    lines.push(center(receipt.footer));
+  }
+
+  lines.push("\n\n");
+
+  return lines.join("\n");
+}
+import { prisma } from "../db/prisma";
+
+export async function getAddonTypes() {
+  return prisma.addonType.findMany({
+    where: { isActive: true, isDeleted: false },
+    orderBy: [
+      { sortOrder: "asc" },
+      { createdAt: "asc" },
+    ],
+  });
+}
+
+export async function getAllAddonTypes() {
+  return prisma.addonType.findMany({
+    where: { isDeleted: false },
+    orderBy: [
+      { isActive: "desc" },
+      { sortOrder: "asc" },
+      { createdAt: "asc" },
+    ],
+  });
+}
+
+export async function createAddonType(name: string, amount: number) {
+  if (!name || !name.trim()) {
+    throw new Error("Addon name required");
+  }
+
+  if (typeof amount !== "number" || amount < 0) {
+    throw new Error("Invalid amount");
+  }
+
+  const trimmed = name.trim();
+
+  const existing = await prisma.addonType.findFirst({
+    where: {
+      name: trimmed,
+      isDeleted: false,
+    },
+  });
+
+  if (existing) {
+    throw new Error("Addon already exists");
+  }
+
+  const last = await prisma.addonType.findFirst({
+    orderBy: { sortOrder: "desc" },
+    select: { sortOrder: true },
+  });
+
+  const nextSort = (last?.sortOrder ?? 0) + 1;
+
+  return prisma.addonType.create({
+    data: {
+      name: trimmed,
+      amount,
+      sortOrder: nextSort,
+    },
+  });
+}
+
+export async function updateAddonType(
+  id: string,
+  data: {
+    name?: string;
+    amount?: number;
+    isActive?: boolean;
+    sortOrder?: number;
+  }
+) {
+  const existing = await prisma.addonType.findUnique({
+    where: { id },
+  });
+
+  if (!existing) throw new Error("Addon not found");
+
+  if (data.name !== undefined) {
+    if (!data.name.trim()) throw new Error("Invalid name");
+
+    const duplicate = await prisma.addonType.findFirst({
+      where: {
+        name: data.name.trim(),
+        isDeleted: false,
+        NOT: { id },
+      },
+    });
+
+    if (duplicate) throw new Error("Addon name already exists");
+
+    data.name = data.name.trim();
+  }
+
+  if (data.amount !== undefined && data.amount < 0) {
+    throw new Error("Invalid amount");
+  }
+
+  return prisma.addonType.update({
+    where: { id },
+    data,
+  });
+}
+
+export async function deleteAddonType(id: string) {
+  const existing = await prisma.addonType.findUnique({
+    where: { id },
+  });
+
+  if (!existing) throw new Error("Addon not found");
+
+  return prisma.addonType.update({
+    where: { id },
+    data: {
+      isDeleted: true,
+      isActive: false,
+    },
+  });
+}
+
+export async function toggleAddonType(id: string, isActive: boolean) {
+  return prisma.addonType.update({
+    where: { id },
+    data: { isActive },
+  });
+}
+
+export async function reorderAddonTypes(order: { id: string; sortOrder: number }[]) {
+  if (!Array.isArray(order) || order.length === 0) return;
+
+  await prisma.$transaction(
+    order.map((o) =>
+      prisma.addonType.updateMany({
+        where: {
+          id: o.id,
+          isDeleted: false,
+        },
+        data: { sortOrder: o.sortOrder },
+      })
+    )
+  );
+}
+import { prisma } from "../db/prisma";
+import { recalculateBill } from "./recalculateBill.service";
+
+export async function addAddonToBill(billId: string, typeId: string) {
+  const bill = await prisma.bill.findUnique({
+    where: { id: billId },
+  });
+
+  if (!bill) throw new Error("Bill not found");
+  
+  if (bill.status !== "UNPAID") throw new Error("Cannot modify paid bill");
+
+  const type = await prisma.addonType.findUnique({
+    where: { id: typeId },
+  });
+
+  if (!type || !type.isActive)
+    throw new Error("Invalid addon");
+
+  const existing = await prisma.billAddon.findFirst({
+    where: { billId, typeId },
+  });
+
+  if (existing) {
+    await prisma.billAddon.update({
+      where: { id: existing.id },
+      data: { quantity: { increment: 1 } },
+    });
+  }
+
+  else {
+    await prisma.billAddon.create({
+      data: {
+        billId,
+        typeId,
+        quantity: 1,
+        amount: type.amount,
+      },
+    });
+  }
+
+  return recalculateBill(billId);
+}
+
+export async function removeAddonFromBill(addonId: string) {
+  const addon = await prisma.billAddon.findUnique({
+    where: { id: addonId },
+    include: { bill: true },
+  });
+
+  if (!addon) throw new Error("Addon not found");
+
+  if (addon.bill.status !== "UNPAID") throw new Error("Cannot modify paid bill");
+
+  if (addon.quantity > 1) {
+    await prisma.billAddon.update({
+      where: { id: addonId },
+      data: { quantity: { decrement: 1 } },
+    });
+  }
+
+  else {
+    await prisma.billAddon.delete({
+      where: { id: addonId },
+    });
+  }
+
+  return recalculateBill(addon.billId);
+}
+
+export async function setAddonQuantity(addonId: string, qty: number) {
+  if (qty < 1) throw new Error("Invalid quantity");
+
+  const addon = await prisma.billAddon.findUnique({
+    where: { id: addonId },
+    include: { bill: true },
+  });
+
+  if (!addon) throw new Error("Addon not found");
+
+  if (addon.bill.status !== "UNPAID") throw new Error("Cannot modify paid bill");
+
+  await prisma.billAddon.update({
+    where: { id: addonId },
+    data: { quantity: qty },
+  });
+
+  return recalculateBill(addon.billId);
+}
+import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
+import { calculateBillAmounts } from "./calculateBillAmounts";
+
+export async function createBillFromOrder(orderId: string) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) throw new Error("Order not found");
+  if (order.source !== "POS")
+    throw new Error("External orders cannot be billed in POS");
+  if (order.status === "CANCELLED" || order.status === "COMPLETED")
+    throw new Error("Order is closed");
+
+  const existing = await prisma.bill.findFirst({
+    where: {
+      orderId,
+      status: { in: ["UNPAID", "PAID"] },
+    },
+  });
+
+  if (existing) throw new Error("Active bill already exists for this order");
+
+  const items = await prisma.orderItem.findMany({
+    where: { orderId },
+  });
+
+  if (items.length === 0) throw new Error("No items in order");
+
+  const amounts = await calculateBillAmounts({
+    order,
+    items,
+    addonTotal: 0,
+  });
+
+  const bill = await prisma.$transaction(async (tx) => {
+    const created = await tx.bill.create({
+      data: {
+        orderId,
+        subtotal: amounts.subtotal,
+        parcelCharge: amounts.parcelCharge,
+        serviceCharge: amounts.serviceCharge,
+        gstRate: amounts.gstRate,
+        gstAmount: amounts.gstAmount,
+        total: amounts.total,
+        status: "UNPAID",
+      },
+    });
+
+    await tx.order.update({
+      where: { id: orderId },
+      data: { status: "BILLING" },
+    });
+
+    if (order.orderType === "DINE_IN" && order.tableNo) {
+      await tx.table.updateMany({
+        where: {
+          name: order.tableNo,
+          status: { not: "MAINTENANCE" },
+        },
+        data: { status: "BILLING" },
+      });
+    }
+
+    return created;
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_BILL",
+      entityId: bill.id,
+      reason: "Bill created from order",
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "BILL",
+    entityId: bill.id,
+    action: "CREATE",
+    payload: bill,
+  });
+
+  return bill;
+}
+
+export async function cancelBill(billId: string, reason: string) {
+  const bill = await prisma.bill.findUnique({
+    where: { id: billId },
+    include: { payments: true },
+  });
+
+  if (!bill) throw new Error("Bill not found");
+
+  const refundedAmount = bill.payments.reduce((s, p) => s + p.amount, 0);
+
+  if (refundedAmount > 0) {
+    await prisma.payment.create({
+      data: {
+        billId,
+        amount: -refundedAmount,
+        mode: "REFUND",
+      },
+    });
+  }
+
+  const cancelled = await prisma.bill.update({
+    where: { id: billId },
+    data: { status: "CANCELLED" },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CANCEL_BILL",
+      entityId: billId,
+      reason,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  const order = await prisma.order.findUnique({
+    where: { id: bill.orderId },
+  });
+
+  await prisma.order.update({
+    where: { id: bill.orderId },
+    data: { status: "CREATED" },
+  });
+
+  if (order?.orderType === "DINE_IN" && order.tableNo) {
+    await prisma.table.updateMany({
+      where: {
+        name: order.tableNo,
+        status: { not: "MAINTENANCE" },
+      },
+      data: { status: "OCCUPIED" },
+    });
+  }
+
+  await pushOutbox({
+    entityType: "BILL",
+    entityId: billId,
+    action: "CANCEL",
+    payload: cancelled,
+  });
+
+  return cancelled;
+}
+import { prisma } from "../db/prisma";
+import { applyGst } from "../utils/gstCalculate";
+import { getSetting, GstSetting } from "./settings.service";
+
+
+type CalcInput = {
+  order: any;
+  items: { qty: number; price: number }[];
+  addonTotal?: number;
+};
+
+export async function calculateBillAmounts({
+  order,
+  items,
+  addonTotal = 0,
+}: CalcInput) {
+  const itemsSubtotal = items.reduce((sum, i) => sum + i.qty * i.price, 0);
+  const subtotal = itemsSubtotal + addonTotal;
+
+  const standardParcel = await getSetting<{
+    enabled: boolean;
+    percent: number;
+    minimum: number;
+  }>("standardParcel", { enabled: false, percent: 0, minimum: 0 });
+
+  let parcelCharge = 0;
+
+  if (
+    order.orderType === "QO" &&
+    order.qoType === "PARCEL" &&
+    standardParcel.enabled
+  ) {
+    const percentAmount = (subtotal * standardParcel.percent) / 100;
+
+    parcelCharge =
+      standardParcel.minimum === 0
+        ? percentAmount
+        : percentAmount <= standardParcel.minimum
+        ? standardParcel.minimum
+        : Math.round(percentAmount);
+  }
+
+  const standardServiceCharge = await getSetting<{
+    enabled: boolean;
+    percent: number;
+    minimum: number;
+  }>("standardServiceCharge", { enabled: false, percent: 0, minimum: 0 });
+
+  let serviceCharge = 0;
+
+  if (order.orderType === "DINE_IN" && order.tableNo && standardServiceCharge.enabled) {
+    const table = await prisma.table.findFirst({
+      where: { name: order.tableNo },
+    });
+
+    if (table?.isPremium) {
+      const percentAmount = (subtotal * standardServiceCharge.percent) / 100;
+
+      serviceCharge =
+        standardServiceCharge.minimum === 0
+          ? percentAmount
+          : percentAmount <= standardServiceCharge.minimum
+          ? standardServiceCharge.minimum
+          : Math.round(percentAmount);
+    }
+  }
+
+  const gst = await getSetting<GstSetting>("gst", {
+    enabled: false,
+    rate: 0,
+    rounding: "ROUND",
+    priceIncludesTax: false,
+  });
+
+  const gstBase = subtotal + parcelCharge;
+
+  const payableBase = gstBase + serviceCharge;
+
+  let gstRate = 0;
+  let gstAmount = 0;
+  let total = payableBase;
+
+  if (gst.enabled) {
+    gstRate = gst.rate;
+
+    const result = applyGst(
+      gstBase,
+      gstRate,
+      gst.rounding,
+      gst.priceIncludesTax ? "INCLUSIVE" : "EXCLUSIVE"
+    );
+
+    gstAmount = result.gstAmount;
+    total = result.total + serviceCharge;
+  }
+
+  return {
+    subtotal,
+    parcelCharge,
+    serviceCharge,
+    gstRate,
+    gstAmount,
+    total,
+  };
+}
+import { prisma } from "../db/prisma";
+import { ORDER_STATUS } from "../constants";
+import { pushOutbox } from "../sync/outbox";
+
+export async function cancelOrder(
+  orderId: string,
+  reason: string,
+  opts?: { system?: boolean; performedByUserId?: string | null }
+) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { bills: true },
+  });
+
+  if (!order) throw new Error("Order not found");
+
+  const isSystem = opts?.system === true;
+
+  if (!isSystem) {
+    const activeBill = order.bills.find(
+      b => b.status === "UNPAID" || b.status === "PAID"
+    );
+
+    if (activeBill) {
+      throw new Error("Order has active billing. Cancel bill first.");
+    }
+  }
+
+  const cancelled = await prisma.order.update({
+    where: { id: orderId },
+    data: { status: ORDER_STATUS.CANCELLED },
+  });
+
+  if (cancelled.orderType === "DINE_IN" && cancelled.tableNo) {
+    await prisma.table.updateMany({
+      where: {
+        name: cancelled.tableNo,
+        status: { not: "MAINTENANCE" },
+      },
+      data: { status: "FREE" },
+    });
+  }
+
+  await prisma.auditLog.create({
+    data: {
+      action: isSystem ? "AUTO_CANCEL_ORDER" : "CANCEL_ORDER",
+      entityId: orderId,
+      reason,
+      performedByUserId: opts?.performedByUserId ?? null,
+    },
+  });
+
+  await pushOutbox({
+    entityType: "ORDER",
+    entityId: orderId,
+    action: isSystem ? "AUTO_CANCEL" : "CANCEL",
+    payload: cancelled,
+  });
+
+  return cancelled;
+}
+import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
+
+export async function closeDay(date: Date) {
+  const start = new Date(date);
+  start.setHours(0, 0, 0, 0);
+
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+
+  const existingDayClose = await prisma.dayClose.findFirst({
+    where: { date: start },
+  });
+
+  if (existingDayClose) {
+    throw new Error("Day already closed");
+  }
+
+  const payments = await prisma.payment.findMany({
+    where: { createdAt: { gte: start, lt: end } },
+  });
+
+  const totals = payments.reduce(
+    (a, p) => {
+      if (p.amount > 0) {
+        a.gross += p.amount;
+        if (p.mode === "CASH") a.cash += p.amount;
+        if (p.mode === "UPI") a.upi += p.amount;
+        if (p.mode === "CARD") a.card += p.amount;
+      }
+      else if (p.amount < 0) {
+        a.refund += Math.abs(p.amount);
+      }
+
+      a.net = a.gross - a.refund;
+      return a;
+    },
+    {
+      gross: 0,
+      refund: 0,
+      net: 0,
+      cash: 0,
+      upi: 0,
+      card: 0,
+    }
+  );
+
+  const dayClose = await prisma.dayClose.create({
+    data: {
+      date: start,
+      totalSales: totals.net,
+      cashTotal: totals.cash,
+      upiTotal: totals.upi,
+      cardTotal: totals.card,
+      refundTotal: totals.refund,
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_DAY_CLOSE",
+      entityId: dayClose.id,
+      reason: `Day closed for ${date.toDateString()}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "DAY_CLOSE",
+    entityId: dayClose.id,
+    action: "CREATE",
+    payload: dayClose,
+  });
+
+  return dayClose;
+}
+import { prisma } from "../db/prisma";
+import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+
+export type ExternalPlatform = "SWIGGY" | "ZOMATO";
+
+/* ───────── SAVE / UPDATE EXTERNAL MENU MAPPING ───────── */
+export async function saveExternalMenuMapping(input: {
+  menuItemId: string;
+  platform: ExternalPlatform;
+  externalItemIds: string[];
+}) {
+  const { menuItemId, platform, externalItemIds } = input;
+
+  const menuItem = await prisma.menuItem.findUnique({
+    where: { id: menuItemId },
+  });
+
+  if (!menuItem) {
+    throw new Error("Menu item not found");
+  }
+
+  await prisma.$transaction([
+    prisma.externalMenuMap.deleteMany({
+      where: {
+        menuItemId,
+        platform,
+      },
+    }),
+
+    prisma.externalMenuMap.createMany({
+      data: externalItemIds.map((externalItemId) => ({
+        menuItemId,
+        platform,
+        externalItemId,
+      })),
+      skipDuplicates: true,
+    }),
+  ]);
+
+  /* ─── AUDIT LOG ─── */
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_EXTERNAL_MENU_MAPPING",
+      entityId: menuItem.id,
+      reason: `External menu mapping updated for ${platform} | Item: ${menuItem.name} | External IDs: ${externalItemIds.join(
+        ", "
+      )}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  /* ─── SYNC OUTBOX ─── */
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: menuItem.id,
+    action: "UPDATE_EXTERNAL_MAPPING",
+    payload: {
+      menuItemId,
+      platform,
+      externalItemIds,
+    },
+  });
+
+  return { success: true };
+}
+
+/* ───────── LIST EXTERNAL MENU MAPPINGS ───────── */
+export async function getExternalMenuMappings() {
+  return prisma.externalMenuMap.findMany({
+    orderBy: { createdAt: "asc" },
+  });
+}
+import { prisma } from "../db/prisma";
+import { ORDER_STATUS } from "../constants";
+import { pushOutbox } from "../sync/outbox";
+
+type ExternalOrderItem = {
+  externalItemId: string;
+  qty: number;
+  price: number;
+};
+
+type CreateExternalOrderInput = {
+  source: "SWIGGY" | "ZOMATO";
+  externalOrderId: string;
+  items: ExternalOrderItem[];
+};
+
+export async function createExternalOrder(
+  input: CreateExternalOrderInput
+) {
+  const { source, externalOrderId, items } = input;
+
+  return await prisma.$transaction(async (tx) => {
+    const existing = await tx.order.findFirst({
+      where: { source, externalOrderId },
+    });
+
+    if (existing) {
+      return existing;
+    }
+
+    const mappings = new Map<string, string>();
+
+    for (const item of items) {
+      const map = await tx.externalMenuMap.findUnique({
+        where: {
+          platform_externalItemId: {
+            platform: source,
+            externalItemId: item.externalItemId,
+          },
+        },
+      });
+
+      if (!map) {
+        throw new Error(
+          `Unmapped external item: ${item.externalItemId}`
+        );
+      }
+
+      mappings.set(item.externalItemId, map.menuItemId);
+    }
+
+    const order = await tx.order.create({
+      data: {
+        orderType: "DELIVERY",
+        status: ORDER_STATUS.CREATED,
+        source,
+        externalOrderId,
+      },
+    });
+
+    for (const item of items) {
+      await tx.orderItem.create({
+        data: {
+          orderId: order.id,
+          menuItemId: mappings.get(item.externalItemId)!,
+          qty: item.qty,
+          price: item.price,
+        },
+      });
+    }
+
+    await pushOutbox({
+      entityType: "ORDER",
+      entityId: order.id,
+      action: "CREATE",
+      payload: order,
+    });
+
+    return order;
+  });
+}
+import fetch from "node-fetch";
+import { createExternalOrder } from "./externalOrder.service";
+import { getSetting, getSystemSetting } from "./settings.service";
+
+type ExternalOrderItem = {
+  externalItemId: string;
+  qty: number;
+  price: number;
+};
+
+type ExternalOrderPayload = {
+  source: "SWIGGY" | "ZOMATO";
+  externalOrderId: string;
+  items: ExternalOrderItem[];
+};
+
+const SERVER_URL = process.env.SYNC_SERVER_URL!;
+const SYNC_API_KEY = process.env.SYNC_API_KEY!;
+
+export async function isSyncEnabled(): Promise<boolean> {
+  const system = await getSystemSetting();
+  return system.syncEnabled;
+}
+
+export async function pollExternalOrders(): Promise<void> {
+  if (!(await isSyncEnabled())) {
+    return;
+  }
+
+  try {
+    const res = await fetch(
+      `${SERVER_URL}/sync/external/orders/pending`,
+      {
+        method: "GET",
+        headers: {
+          "x-sync-key": SYNC_API_KEY,
+          "x-pos-id": process.env.POS_ID!,
+        },
+      }
+    );
+
+    if (!res.ok) {
+      console.log("Server URL:", SERVER_URL);
+      console.error("Failed to fetch external orders", res.status);
+      return;
+    }
+
+    const orders =
+      (await res.json()) as ExternalOrderPayload[];
+
+    if (!Array.isArray(orders) || orders.length === 0) {
+      return;
+    }
+
+    for (const order of orders) {
+      try {
+        await createExternalOrder(order);
+        await fetch(`${SERVER_URL}/sync/external/orders/ack`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-sync-key": SYNC_API_KEY,
+            "x-pos-id": process.env.POS_ID!,
+          },
+          body: JSON.stringify({
+            source: order.source,
+            externalOrderId: order.externalOrderId,
+          }),
+        });
+      }
+      catch (err) {
+        console.error(
+          "Failed to process external order",
+          order.externalOrderId,
+          err
+        );
+      }
+    }
+  }
+  catch (err) {
+    console.error("External polling error", err);
+  }
+}
+import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+
+export async function setItemAvailability(
+  menuItemId: string,
+  isEnabled: boolean
+) {
+  const item = await prisma.menuItem.update({
+    where: { id: menuItemId },
+    data: { isEnabled },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: isEnabled
+        ? "ENABLE_MENU_ITEM"
+        : "DISABLE_MENU_ITEM",
+      entityId: item.id,
+      reason: isEnabled
+        ? `Menu item enabled: ${item.name}`
+        : `Menu item disabled: ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  return item;
+}
+import { prisma } from "../db/prisma";
+import { ORDER_STATUS } from "../constants";
+import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+
+type CreateOrderInput = {
+  orderType: string;
+  tableNo?: string;
+  qoType?: string;
+};
+
+export async function createOrder(input: CreateOrderInput) {
+  const activeSession = await prisma.session.findFirst({
+    where: { isActive: true },
+  });
+
+  const sessionSnapshot = activeSession?.name ?? "UNKNOWN";
+
+  if (input.orderType === "QO") {
+    if (!input.qoType || !["PARCEL", "SELF_SERVICE"].includes(input.qoType)) {
+      throw new Error("Invalid QO type");
+    }
+  }
+
+  if (input.orderType !== "QO" && input.qoType) {
+    throw new Error("qoType allowed only for QO orders");
+  }
+
+  if (input.orderType === "DINE_IN" && input.tableNo) {
+    const existing = await prisma.order.findFirst({
+      where: {
+        tableNo: input.tableNo,
+        status: ORDER_STATUS.CREATED,
+      },
+    });
+
+    if (existing) {
+      throw new Error("Active order already exists for this table");
+    }
+  }
+
+  const order = await prisma.order.create({
+    data: {
+      orderType: input.orderType,
+      qoType: input.orderType === "QO" ? input.qoType : null,
+      status: ORDER_STATUS.CREATED,
+      tableNo: input.tableNo?.trim(),
+      session: sessionSnapshot,
+    },
+  });
+
+  if (input.orderType === "DINE_IN" && input.tableNo) {
+    await prisma.table.update({
+      where: { name: input.tableNo },
+      data: { status: "OCCUPIED" },
+    });
+  }
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_ORDER",
+      entityId: order.id,
+      reason: "Order created",
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "ORDER",
+    entityId: order.id,
+    action: "CREATE",
+    payload: order,
+  });
+
+  return order;
+}
+import { prisma } from "../db/prisma";
+import { ORDER_STATUS } from "../constants";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+
+type AddItemInput = {
+  orderId: string;
+  menuItemId: string;
+  qty: number;
+  price: number;
+};
+
+type UpdateItemQtyInput = {
+  orderItemId: string;
+  delta: number;
+};
+
+export async function addItemToOrder(input: AddItemInput) {
+  const order = await prisma.order.findUnique({
+    where: { id: input.orderId },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  if (
+    order.status === ORDER_STATUS.COMPLETED ||
+    order.status === ORDER_STATUS.CANCELLED
+  ) {
+    throw new Error("Cannot add items to completed/cancelled order");
+  }
+
+  const existing = await prisma.orderItem.findFirst({
+    where: {
+      orderId: input.orderId,
+      menuItemId: input.menuItemId,
+    },
+  });
+
+  let item;
+
+  if (existing) {
+    item = await prisma.orderItem.update({
+      where: { id: existing.id },
+      data: {
+        qty: existing.qty + input.qty,
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: "UPDATE_ORDER_ITEM_QTY",
+        entityId: item.id,
+        reason: `Order item quantity increased | orderId=${order.id} | menuItemId=${input.menuItemId} | +${input.qty}`,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+  } else {
+    item = await prisma.orderItem.create({
+      data: {
+        orderId: input.orderId,
+        menuItemId: input.menuItemId,
+        qty: input.qty,
+        price: input.price,
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: "CREATE_ORDER_ITEM",
+        entityId: item.id,
+        reason: `Order item added | orderId=${order.id} | menuItemId=${input.menuItemId} | qty=${input.qty}`,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+  }
+
+  return item;
+}
+
+export async function updateOrderItemQty(input: UpdateItemQtyInput) {
+  const item = await prisma.orderItem.findUnique({
+    where: { id: input.orderItemId },
+    include: { order: true },
+  });
+
+  if (!item) throw new Error("Order item not found");
+
+  if (
+    item.order.status === ORDER_STATUS.COMPLETED ||
+    item.order.status === ORDER_STATUS.CANCELLED
+  ) {
+    throw new Error("Cannot modify completed/cancelled order");
+  }
+
+  const newQty = item.qty + input.delta;
+
+  if (newQty <= 0) {
+    await prisma.orderItem.delete({
+      where: { id: item.id },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: "DELETE_ORDER_ITEM",
+        entityId: item.id,
+        reason: `Order item removed | orderId=${item.orderId} | delta=${input.delta}`,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+
+    return { removed: true };
+  }
+
+  const updated = await prisma.orderItem.update({
+    where: { id: item.id },
+    data: { qty: newQty },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_ORDER_ITEM_QTY",
+      entityId: updated.id,
+      reason: `Order item quantity updated | orderId=${item.orderId} | delta=${input.delta} | newQty=${newQty}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  return updated;
+}
+import { prisma } from "../db/prisma";
+import { ORDER_STATUS } from "../constants";
+import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+
+export async function overrideCompleteOrder(
+  orderId: string,
+  reason: string
+) {
+  if (!reason || reason.trim().length < 5) {
+    throw new Error("Override reason required");
+  }
+
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  if (!order) throw new Error("Order not found");
+
+  const updated = await prisma.order.update({
+    where: { id: orderId },
+    data: { status: ORDER_STATUS.COMPLETED },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "OVERRIDE_COMPLETE",
+      entityId: orderId,
+      reason,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "ORDER",
+    entityId: orderId,
+    action: "OVERRIDE_COMPLETE",
+    payload: updated,
+  });
+
+  return updated;
+}
+import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
+
+export async function getOrderWithBill(orderId: string) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: {
+      items: {
+        include: {
+          menuItem: true,
+        },
+      },
+      bills: {
+        where: { status: { not: "CANCELLED" } },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+        include: {
+          addons: {
+            include: {
+              type: true,
+            },
+          },
+          payments: true,
+        },
+      },
+    },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  return {
+    order,
+    items: order.items,
+    bill: order.bills[0] ?? null,
+  };
+}
+
+export async function completeDeliveryOrder(orderId: string) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  if (order.orderType !== "DELIVERY") {
+    throw new Error("Not a delivery order");
+  }
+
+  if (order.isDeliveryOrderCompleted) {
+    return order;
+  }
+
+  const updated = await prisma.order.update({
+    where: { id: orderId },
+    data: {
+      isDeliveryOrderCompleted: true,
+      status: "COMPLETED",
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "COMPLETE_DELIVERY_ORDER",
+      entityId: updated.id,
+      reason: `Delivery order completed`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "COMPLETE_DELIVERY_ORDER",
+    entityId: orderId,
+    action: "COMPLETE_DELIVERY",
+    payload: updated,
+  });
+
+  return updated;
+}
+import { prisma } from "../db/prisma";
+import { ORDER_STATUS } from "../constants";
+import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+
+export async function updateOrderStatus(
+  orderId: string,
+  nextStatus: string
+) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  const isExternalDeliveryFastComplete =
+    order.orderType === "DELIVERY" &&
+    order.externalOrderId !== null &&
+    order.status === ORDER_STATUS.CREATED &&
+    nextStatus === ORDER_STATUS.COMPLETED;
+
+  const validFlow: Record<string, string[]> = {
+    [ORDER_STATUS.CREATED]: [ORDER_STATUS.PREPARING],
+    [ORDER_STATUS.PREPARING]: [ORDER_STATUS.READY],
+    [ORDER_STATUS.READY]: [ORDER_STATUS.COMPLETED],
+  };
+
+  const allowedNext = validFlow[order.status] || [];
+
+  if (!isExternalDeliveryFastComplete && !allowedNext.includes(nextStatus)) {
+    throw new Error(
+      `Invalid status transition from ${order.status} to ${nextStatus}`
+    );
+  }
+
+  const updated = await prisma.order.update({
+    where: { id: orderId },
+    data: { status: nextStatus },
+  });
+
+  if (
+    updated.orderType === "DINE_IN" &&
+    nextStatus === ORDER_STATUS.COMPLETED &&
+    updated.tableNo
+  ) {
+    await prisma.table.updateMany({
+      where: {
+        name: updated.tableNo,
+        status: { not: "MAINTENANCE" },
+      },
+      data: { status: "FREE" },
+    });
+  }
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_ORDER_STATUS",
+      entityId: updated.id,
+      reason: `Order status changed to ${nextStatus}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "ORDER",
+    entityId: orderId,
+    action: "STATUS_CHANGE",
+    payload: updated,
+  });
+
+  return updated;
+}
+import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
+
+export async function addPayment(
+  billId: string,
+  amount: number,
+  mode: string
+) {
+  if (amount <= 0) {
+    throw new Error("Invalid payment amount");
+  }
+
+  const bill = await prisma.bill.findUnique({
+    where: { id: billId },
+    include: { payments: true },
+  });
+
+  if (!bill) throw new Error("Bill not found");
+
+  const paidSoFar = bill.payments.reduce((s, p) => s + p.amount, 0);
+  const newTotalPaid = paidSoFar + amount;
+
+  const status = newTotalPaid >= bill.total ? "PAID" : "PARTIAL";
+
+  const payment = await prisma.payment.create({
+    data: { billId, amount, mode: mode.trim() },
+  });
+
+  await prisma.bill.update({
+    where: { id: billId },
+    data: { status },
+  });
+
+  if (status === "PAID") {
+    const order = await prisma.order.findUnique({
+      where: { id: bill.orderId },
+    });
+
+    if (order && order.status !== "COMPLETED") {
+      await prisma.order.update({
+        where: { id: order.id },
+        data: { status: "COMPLETED" },
+      });
+
+      await pushOutbox({
+        entityType: "ORDER",
+        entityId: order.id,
+        action: "COMPLETE",
+        payload: { status: "COMPLETED" },
+      });
+    }
+
+    if (order?.orderType === "DINE_IN" && order.tableNo) {
+      await prisma.table.updateMany({
+        where: {
+          name: order.tableNo,
+          status: { not: "MAINTENANCE" },
+        },
+        data: { status: "FREE" },
+      });
+    }
+  }
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_PAYMENT",
+      entityId: payment.id,
+      reason: `Payment of ${amount} added`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "PAYMENT",
+    entityId: payment.id,
+    action: "CREATE",
+    payload: payment,
+  });
+
+  return payment;
+}
+export async function printReceipt(payload: any) {
+  // Fire-and-forget stub
+  // Later: ESC/POS integration
+  console.log("🖨️ PRINT REQUEST:", payload);
+}
+import { prisma } from "../db/prisma";
+import { pushOutbox } from "../sync/outbox";
+import { calculateBillAmounts } from "./calculateBillAmounts";
+
+export async function recalculateBill(billId: string) {
+  const bill = await prisma.bill.findUnique({
+    where: { id: billId },
+    include: {
+      order: true,
+      addons: true,
+    },
+  });
+
+  if (!bill) throw new Error("Bill not found");
+  // if (bill.status !== "UNPAID") throw new Error("Cannot modify a closed bill");
+
+  const items = await prisma.orderItem.findMany({
+    where: { orderId: bill.orderId },
+  });
+
+  if (items.length === 0) throw new Error("Order has no items");
+
+  const addonTotal = bill.addons.reduce(
+    (sum, a) => sum + a.quantity * a.amount,
+    0
+  );
+
+  const amounts = await calculateBillAmounts({
+    order: bill.order,
+    items,
+    addonTotal,
+  });
+
+  await prisma.bill.update({
+    where: { id: billId },
+    data: {
+      subtotal: amounts.subtotal,
+      parcelCharge: amounts.parcelCharge,
+      serviceCharge: amounts.serviceCharge,
+      gstRate: amounts.gstRate,
+      gstAmount: amounts.gstAmount,
+      total: amounts.total,
+    },
+  });
+
+  const fullBill = await prisma.bill.findUnique({
+    where: { id: billId },
+    include: {
+      addons: {
+        include: { type: true },
+      },
+      payments: true,
+    },
+  });
+
+  await pushOutbox({
+    entityType: "BILL",
+    entityId: billId,
+    action: "UPDATE",
+    payload: fullBill,
+  });
+
+  return fullBill;
+}
+import { prisma } from "../db/prisma";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
+
+export async function refundOrder(input: {
+  orderId: string;
+  billId?: string;
+  amount: number;
+  mode: string;
+  reason: string;
+}) {
+  const { orderId, billId, amount, mode, reason } = input;
+
+  if (!orderId) {
+    throw new Error("Order ID is required");
+  }
+
+  if (amount <= 0) {
+    throw new Error("Invalid refund amount");
+  }
+
+  if (!reason || reason.trim().length < 1) {
+    throw new Error("Refund reason required");
+  }
+
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: {
+      bills: {
+        include: { payments: true },
+      },
+    },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  if (billId) {
+    const bill = order.bills.find(b => b.id === billId);
+
+    if (!bill) {
+      throw new Error("Bill not found for this order");
+    }
+
+    // ✅ Count ONLY positive payments
+    const totalPaid = bill.payments
+      .filter(p => p.amount > 0)
+      .reduce((sum, p) => sum + p.amount, 0);
+
+    const refundedAgg = await prisma.refund.aggregate({
+      where: { billId },
+      _sum: { amount: true },
+    });
+
+    const alreadyRefunded =
+      refundedAgg._sum.amount ?? 0;
+
+    const refundable = totalPaid - alreadyRefunded;
+
+    if (amount > refundable) {
+      throw new Error(
+        `Refund exceeds refundable amount (₹${refundable})`
+      );
+    }
+  }
+
+  return await prisma.$transaction(async tx => {
+    const refund = await tx.refund.create({
+      data: {
+        orderId,
+        billId,
+        amount,
+        mode,
+        reason,
+      },
+    });
+    
+    await tx.auditLog.create({
+      data: {
+        action: "REFUND_ORDER",
+        entityId: refund.id,
+        reason,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+
+    await pushOutbox({
+      entityType: "REFUND",
+      entityId: refund.id,
+      action: "CREATE",
+      payload: refund,
+    });
+
+    return refund;
+  });
+}
+
+export async function getOrderHistoryForRefunds({
+  days = 30,
+  page = 1,
+  limit = 20,
+}: {
+  days?: number;
+  page?: number;
+  limit?: number;
+}) {
+  const now = new Date();
+  const fromDate = new Date();
+  fromDate.setDate(fromDate.getDate() - days);
+
+  const skip = (page - 1) * limit;
+
+  const [orders, total] = await Promise.all([
+    prisma.order.findMany({
+      where: {
+        createdAt: {
+          gte: fromDate,
+          lte: now,
+        },
+        status: {
+          in: ["COMPLETED", "CANCELLED"],
+        },
+      },
+      include: {
+        items: true,
+        bills: {
+          where: { status: "PAID" },
+          orderBy: { createdAt: "desc" },
+          take: 1,
+        },
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      skip,
+      take: limit,
+    }),
+
+    prisma.order.count({
+      where: {
+        createdAt: {
+          gte: fromDate,
+          lte: now,
+        },
+        status: {
+          in: ["COMPLETED", "CANCELLED"],
+        },
+      },
+    }),
+  ]);
+
+  return {
+    data: orders,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+    },
+  };
+}
+import { prisma } from "../db/prisma";
+import { isNowInRange } from "../utils/sessionTime";
+import { getSetting } from "./settings.service";
+
+export async function isAutoSessionEnabled() {
+  const autoSession = await getSetting("autoSession", { enabled: false });
+  return autoSession.enabled;
+}
+
+export async function autoSwitchSession() {
+  if (!(await isAutoSessionEnabled())) {
+    return;
+  }
+
+  const sessions = await prisma.session.findMany({
+    where: { isDeleted: false },
+    orderBy: { createdAt: "asc" },
+  });
+
+  let activeSessionId: string | null = null;
+  let matchedSessionName: string | null = null;
+
+  for (const s of sessions) {
+    if (isNowInRange(s.startTime, s.endTime)) {
+      activeSessionId = s.id;
+      matchedSessionName = s.name;
+      break;
+    }
+  }
+
+  if (!activeSessionId) {
+    return;
+  }
+
+  const currentActive = await prisma.session.findFirst({
+    where: { isActive: true },
+  });
+
+  if (currentActive?.id === activeSessionId) {
+    return;
+  }
+
+  await prisma.session.updateMany({
+    where: { isActive: true },
+    data: { isActive: false },
+  });
+
+  await prisma.session.update({
+    where: { id: activeSessionId },
+    data: { isActive: true },
+  });
+}
+export const SETTINGS_DEFAULTS = {
+  gst: {
+    enabled: false,
+    rate: 0,
+    rounding: "ROUND" as "ROUND" | "FLOOR" | "CEIL",
+    priceIncludesTax: false,
+  },
+
+  system: {
+    kitchenEnabled: true,
+    syncEnabled: true,
+    posLocked: false,
+    lockReason: null as string | null,
+  },
+
+  autoCancel: {
+    afterHours: 10,
+  },
+
+  autoSession: {
+    enabled: false,
+  },
+
+  receipt: {
+    restaurantName: "Hotel",
+    gstin: "",
+    header: "RECEIPT",
+    footer: "Thank you!",
+    showGstBreakup: true,
+  },
+
+  sync: {
+    enabled: true,
+  },
+
+  standardParcel: {
+    enabled: false,
+    percent: 5,
+    minimum: 10,
+  },
+
+  standardServiceCharge: {
+    enabled: false,
+    percent: 5,
+    minimum: 25,
+  },
+
+  qoType: 1,
+  parcelPriceInclusive: true,
+  premiumPriceInclusive: true,
+} as const;
+
+export type SettingKey = keyof typeof SETTINGS_DEFAULTS;
+import { prisma } from "../db/prisma";
+import { Prisma } from "@prisma/client";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+import { pushOutbox } from "../sync/outbox";
+import { normalizeSetting } from "../utils/normalizeSetting";
+import { SettingKey, SETTINGS_DEFAULTS } from "./settings.default";
+
+type JsonValue = Prisma.InputJsonValue;
+
+export type SystemSetting = typeof SETTINGS_DEFAULTS.system;
+export type GstSetting = typeof SETTINGS_DEFAULTS.gst;
+export type ReceiptSetting = typeof SETTINGS_DEFAULTS.receipt;
+
+/* ─────────────────────────────────────────────
+   READ
+───────────────────────────────────────────── */
+
+export async function getSetting<T extends JsonValue>(
+  key: SettingKey,
+  defaultValue: T
+): Promise<T> {
+  const setting = await prisma.setting.upsert({
+    where: { key },
+    update: {},
+    create: { key, value: defaultValue },
+  });
+
+  const normalized = normalizeSetting(key, setting.value);
+
+  if (JSON.stringify(setting.value) !== JSON.stringify(normalized)) {
+    await prisma.setting.update({
+      where: { key },
+      data: {
+        value: normalized as Prisma.InputJsonValue,
+      },
+    });
+  }
+
+  return normalized as T;
+}
+
+/* ─────────────────────────────────────────────
+   WRITE
+───────────────────────────────────────────── */
+
+export async function updateSetting(
+  key: SettingKey,
+  value: JsonValue
+) {
+  const normalized = normalizeSetting(key, value);
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_SETTING",
+      entityId: key,
+      reason: `Setting updated: ${key}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SETTING",
+    entityId: key,
+    action: "UPDATE",
+    payload: { key, value: normalized },
+  });
+
+  return prisma.setting.upsert({
+    where: { key },
+    update: {
+      value: normalized as Prisma.InputJsonValue,
+    },
+    create: {
+      key,
+      value: normalized as Prisma.InputJsonValue,
+    },
+  });
+}
+
+/* ─────────────────────────────────────────────
+   HELPERS
+───────────────────────────────────────────── */
+
+export async function getSystemSetting(): Promise<SystemSetting> {
+  return getSetting("system", SETTINGS_DEFAULTS.system);
+}
+
+export async function isKitchenEnabled(): Promise<boolean> {
+  const system = await getSystemSetting();
+  return system.kitchenEnabled;
+}
+
+export async function isPosLocked(): Promise<{
+  locked: boolean;
+  reason: string | null;
+}> {
+  const system = await getSystemSetting();
+  return {
+    locked: system.posLocked,
+    reason: system.lockReason,
+  };
+}
+
+export async function getAllSettings() {
+  const list = await prisma.setting.findMany({
+    orderBy: { key: "asc" },
+  });
+
+  return list.map((s) => ({
+    key: s.key,
+    value: normalizeSetting(s.key as SettingKey, s.value),
+  }));
+}
+import { prisma } from "../db/prisma";
+import { UserRole } from "../constants";
+import { encrypt, decrypt } from "../utils/crypto";
+import { pushOutbox } from "../sync/outbox";
+import { getCurrentUserId } from "../middlewares/requestContext.middleware";
+
+export async function createUser(input: {
+  name: string;
+  password: string;
+  role: UserRole;
+}) {
+  if (!input.name?.trim()) {
+    throw new Error("Username required");
+  }
+
+  if (!input.password || input.password.length < 4) {
+    throw new Error("Password must be at least 4 characters");
+  }
+
+  const user = await prisma.user.create({
+    data: {
+      name: input.name.trim(),
+      password: encrypt(input.password),
+      role: input.role,
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_USER",
+      entityId: user.id,
+      reason: `User created: ${user.name} (${user.role})`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "USER",
+    entityId: user.id,
+    action: "CREATE",
+    payload: user,
+  });
+
+  return user;
+}
+
+export async function loginUser(input: {
+  name: string;
+  password: string;
+}) {
+  const user = await prisma.user.findFirst({
+    where: {
+      name: input.name,
+      isActive: true,
+      isDeleted: false,
+    },
+  });
+
+  if (!user) {
+    throw new Error("Invalid username or password");
+  }
+
+  const stored = decrypt(user.password);
+
+  if (stored !== input.password) {
+    throw new Error("Invalid username or password");
+  }
+
+  return {
+    id: user.id,
+    name: user.name,
+    role: user.role,
+  };
+}
+
+export async function listUsers() {
+  const users = await prisma.user.findMany({
+    where: { isDeleted: false },
+    orderBy: { createdAt: "asc" },
+  });
+
+  return users.map(u => ({
+    ...u,
+    password: decrypt(u.password),
+  }));
+}
+
+export async function setUserActive(
+  userId: string,
+  isActive: boolean
+) {
+  const user = await prisma.user.update({
+    where: { id: userId },
+    data: { isActive },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: isActive ? "ENABLE_USER" : "DISABLE_USER",
+      entityId: user.id,
+      reason: isActive
+        ? `User enabled: ${user.name}`
+        : `User disabled: ${user.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "USER",
+    entityId: user.id,
+    action: isActive ? "ENABLE" : "DISABLE",
+    payload: user,
+  });
+
+  return user;
+}
+
+export async function updateUser(
+  userId: string,
+  input: {
+    password?: string;
+    role?: UserRole;
+  }
+) {
+  const user = await prisma.user.update({
+    where: { id: userId },
+    data: {
+      ...(input.password && {
+        password: encrypt(input.password),
+      }),
+      ...(input.role && { role: input.role }),
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_USER",
+      entityId: user.id,
+      reason: `User updated: ${user.name}${
+        input.role ? ` | role=${input.role}` : ""
+      }${input.password ? " | password changed" : ""}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "USER",
+    entityId: user.id,
+    action: "UPDATE",
+    payload: user,
+  });
+
+  return user;
+}
+
+export async function deleteUser(userId: string) {
+  const user = await prisma.user.update({
+    where: { id: userId },
+    data: {
+      isDeleted: true,
+      isActive: false,
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "DELETE_USER",
+      entityId: user.id,
+      reason: `User deleted: ${user.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "USER",
+    entityId: user.id,
+    action: "DELETE",
+    payload: user,
+  });
+
+  return user;
+}
+import { prisma } from "../db/prisma";
+
+type OutboxInput = {
+  entityType: string;
+  entityId: string;
+  action: string;
+  payload: any;
+};
+
+export async function pushOutbox(input: OutboxInput) {
+  await prisma.syncOutbox.create({
+    data: {
+      entityType: input.entityType,
+      entityId: input.entityId,
+      action: input.action,
+      payload: input.payload,
+      status: "PENDING",
+    },
+  });
+}
+import { prisma } from "../db/prisma";
+import axios from "axios";
+import { getSetting } from "../services/settings.service";
+
+const SERVER_URL = process.env.SYNC_SERVER_URL!;
+const url = `${SERVER_URL}/sync/events`;
+const POS_ID = process.env.POS_ID!;
+const BATCH_SIZE = 50;
+
+export async function runSyncOnce() {
+  const sync = await getSetting("sync", { enabled: true });
+
+  if (!sync.enabled) {
+    return;
+  }
+
+  const events = await prisma.syncOutbox.findMany({
+    where: { status: { in: ["PENDING", "FAILED"] } },
+    orderBy: { createdAt: "asc" },
+    take: BATCH_SIZE,
+  });
+
+  if (events.length === 0) return;
+
+  try {
+    const res = await axios.post(
+      url,
+      {
+        pos_id: POS_ID,
+        events: events.map(e => ({
+          outbox_id: e.id,
+          entity_type: e.entityType,
+          entity_id: e.entityId,
+          action: e.action,
+          payload: e.payload,
+          occurred_at: e.createdAt,
+        })),
+      },
+      {
+        headers: {
+          "x-sync-key": process.env.SYNC_API_KEY,
+        },
+        timeout: 10_000,
+      }
+    );
+
+    const acked: string[] = res.data.acked_outbox_ids || [];
+
+    if (acked.length > 0) {
+      await prisma.syncOutbox.updateMany({
+        where: { id: { in: acked } },
+        data: {
+          status: "SENT",
+          sentAt: new Date(),
+        },
+      });
+    }
+  } catch (err: any) {
+    await prisma.syncOutbox.updateMany({
+      where: { id: { in: events.map(e => e.id) } },
+      data: {
+        status: "FAILED",
+        retryCount: { increment: 1 },
+        lastError: err?.message ?? "sync error",
+      },
+    });
+  }
+}
+import crypto from "crypto";
+
+const ALGO = "aes-256-cbc";
+const SECRET_KEY = process.env.POS_SECRET_KEY!;
+const IV_LENGTH = 16;
+
+export function encrypt(text: string): string {
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv(
+    ALGO,
+    Buffer.from(SECRET_KEY),
+    iv
+  );
+
+  let encrypted = cipher.update(text, "utf8", "hex");
+  encrypted += cipher.final("hex");
+
+  return iv.toString("hex") + ":" + encrypted;
+}
+
+export function decrypt(payload: string): string {
+  const [ivHex, encryptedText] = payload.split(":");
+
+  const iv = Buffer.from(ivHex, "hex");
+  const decipher = crypto.createDecipheriv(
+    ALGO,
+    Buffer.from(SECRET_KEY),
+    iv
+  );
+
+  let decrypted = decipher.update(encryptedText, "hex", "utf8");
+  decrypted += decipher.final("utf8");
+
+  return decrypted;
+}
+export type GstSetting = {
+  enabled: boolean;
+  rate: number;
+  rounding: "ROUND" | "FLOOR" | "CEIL";
+  priceIncludesTax: boolean;
+};
+
+export type GstMode = "EXCLUSIVE" | "INCLUSIVE";
+
+export function applyGst(
+  amount: number,
+  rate: number,
+  rounding: "ROUND" | "FLOOR" | "CEIL",
+  mode: GstMode
+) {
+  const round = (val: number) =>
+    rounding === "FLOOR"
+      ? Math.floor(val)
+      : rounding === "CEIL"
+      ? Math.ceil(val)
+      : Math.round(val);
+
+  if (mode === "EXCLUSIVE") {
+    const rawGst = (amount * rate) / 100;
+    const gst = round(rawGst);
+
+    return {
+      taxableAmount: amount,
+      gstAmount: gst,
+      total: amount + gst,
+    };
+  }
+
+  const baseRaw = (amount * 100) / (100 + rate);
+  const base = round(baseRaw);
+  const gst = amount - base;
+
+  return {
+    taxableAmount: base,
+    gstAmount: gst,
+    total: amount,
+  };
+}
+import { JsonValue } from "@prisma/client/runtime/library";
+import { SettingKey } from "../services/settings.default";
+
+export function normalizeSetting(
+  key: SettingKey,
+  value: any
+): JsonValue {
+
+  if (key === "system") {
+    return {
+      kitchenEnabled: !!value.kitchenEnabled,
+      syncEnabled: !!value.syncEnabled,
+      posLocked: !!value.posLocked,
+      lockReason: value.posLocked
+        ? value.lockReason ?? "Locked by admin"
+        : null,
+    };
+  }
+
+  if (key === "gst") {
+    return {
+      enabled: !!value.enabled,
+      rate: Number(value.rate ?? 0),
+      rounding: ["ROUND", "FLOOR", "CEIL"].includes(value.rounding)
+        ? value.rounding
+        : "ROUND",
+      priceIncludesTax: !!value.priceIncludesTax,
+    };
+  }
+
+  if (key === "autoCancel") {
+    return {
+      afterHours: Number(value.afterHours) || 10,
+    };
+  }
+
+  if (key === "standardParcel") {
+    return {
+      enabled: !!value.enabled,
+      percent: Number(value.percent ?? 0),
+      minimum: Number(value.minimum ?? 0),
+    };
+  }
+
+  if (key === "standardServiceCharge") {
+    return {
+      enabled: !!value.enabled,
+      percent: Number(value.percent ?? 0),
+      minimum: Number(value.minimum ?? 0),
+    };
+  }
+
+  return value;
+}
+export function getMonthRange(year: number, month: number) {
+  const start = new Date(year, month - 1, 1, 0, 0, 0, 0);
+  const end = new Date(year, month, 1, 0, 0, 0, 0);
+  return { start, end };
+}
+import { prisma } from "../db/prisma";
+
+export function isNowInRange(start: string, end: string) {
+  const now = new Date();
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+
+  const [sh, sm] = start.split(":").map(Number);
+  const [eh, em] = end.split(":").map(Number);
+
+  const startMinutes = sh * 60 + sm;
+  const endMinutes = eh * 60 + em;
+
+  if (start === "00:00" && end === "00:00") return false;
+
+  if (startMinutes < endMinutes) {
+    return nowMinutes >= startMinutes && nowMinutes < endMinutes;
+  }
+
+  return nowMinutes >= startMinutes || nowMinutes < endMinutes;
+}
+
+function toMinutes(time: string) {
+  const [h, m] = time.split(":").map(Number);
+  return h * 60 + m;
+}
+
+function getRanges(start: string, end: string): [number, number][] {
+  const s = toMinutes(start);
+  const e = toMinutes(end);
+
+  if (s < e) {
+    return [[s, e]];
+  }
+
+  return [
+    [s, 1440],
+    [0, e],
+  ];
+}
+
+function rangesOverlap(
+  a: [number, number],
+  b: [number, number]
+) {
+  return a[0] < b[1] && b[0] < a[1];
+}
+
+export async function hasSessionConflict(
+  sessionId: string | null,
+  startTime: string,
+  endTime: string
+) {
+  const sessions = await prisma.session.findMany({
+    where: {
+      isDeleted: false,
+      ...(sessionId && { id: { not: sessionId } }),
+    },
+  });
+
+  const newRanges = getRanges(startTime, endTime);
+
+  for (const s of sessions) {
+    if (s.startTime === "00:00" && s.endTime === "00:00") {
+      continue;
+    }
+
+    const existingRanges = getRanges(
+      s.startTime,
+      s.endTime
+    );
+
+    for (const nr of newRanges) {
+      for (const er of existingRanges) {
+        if (rangesOverlap(nr, er)) {
+          return s;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+import express from "express";
+import cors from "cors";
+import { prisma } from "./db/prisma";
+import { runAllSeeds } from "../prisma/seed/seed";
+import { ORDER_TYPES } from "./constants";
+import swaggerUi from "swagger-ui-express";
+import { swaggerSpec } from "./swagger";
+import { runSyncOnce } from "./sync/worker";
+import { createOrder } from "./services/order.service";
+import { addItemToOrder, updateOrderItemQty } from "./services/orderItem.service";
+import { updateOrderStatus } from "./services/orderStatus.service";
+import { overrideCompleteOrder } from "./services/orderOverride.service";
+import { createBillFromOrder } from "./services/billing.service";
+import { addPayment } from "./services/payment.service";
+import { closeDay } from "./services/dayClose.service";
+import { printReceipt } from "./services/print.service";
+import { setItemAvailability } from "./services/kds.service";
+import { cancelOrder } from "./services/cancel.service";
+import { cancelBill } from "./services/billing.service";
+import { autoCancelStaleKitchenTickets, autoCancelStaleOrders } from "./jobs/autoCleanup.job";
+import { getMonthRange } from "./utils/reportDate";
+import { getAllSettings, getSetting, isKitchenEnabled, updateSetting } from "./services/settings.service";
+import { posLockGuard } from "./middlewares/posLock.middleware";
+import { SettingKey, SETTINGS_DEFAULTS } from "./services/settings.default";
+import { generateBillingReceipt } from "./services/receipts/billing.receipt";
+import { generateOrderReceipt } from "./services/receipts/order.receipt";
+import { autoSwitchSession, isAutoSessionEnabled } from "./services/session.service";
+import { hasSessionConflict } from "./utils/sessionTime";
+import { createExternalOrder } from "./services/externalOrder.service";
+import { pollExternalOrders } from "./services/externalPoller.service";
+import { assertPosEditableOrder } from "./guards/externalOrder.guard";
+import { completeDeliveryOrder, getOrderWithBill } from "./services/orderQuery.service";
+import { getExternalMenuMappings, saveExternalMenuMapping } from "./services/externalMenuMap.service";
+import { createUser, deleteUser, listUsers, loginUser, setUserActive, updateUser } from "./services/user.service";
+import { attachUser } from "./middlewares/userContext.middleware";
+import { requireUser } from "./guards/requireUser";
+import { getCurrentUserId } from "./middlewares/requestContext.middleware";
+import { pushOutbox } from "./sync/outbox";
+import { getOrderHistoryForRefunds, refundOrder } from "./services/refund.service";
+import { normalizeSetting } from "./utils/normalizeSetting";
+import { addAddonToBill, removeAddonFromBill, setAddonQuantity } from "./services/billAddon.service";
+import { createAddonType, deleteAddonType, getAddonTypes, getAllAddonTypes, reorderAddonTypes, updateAddonType } from "./services/addonType.service";
+import { recalculateBill } from "./services/recalculateBill.service";
+
+const app = express();
+const PORT = 3000;
+const API_KEY = process.env.SYNC_API_KEY;
+
+app.use(cors());
+app.use(express.json());
+app.use("/swagger", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+
+async function bootstrap() {
+  if (
+    process.env.NODE_ENV === "development"
+  ) {
+    await runAllSeeds();
+  }
+}
+
+bootstrap();
+
+app.get("/health", async (_req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.json({ status: "OK", db: "CONNECTED" });
+  } catch (err) {
+    res.status(500).json({ status: "ERROR", db: "NOT_CONNECTED" });
+  }
+});
+
+app.get("/sync/health", async (_req, res) => {
+  const pending = await prisma.syncOutbox.count({
+    where: { status: "PENDING" },
+  });
+
+  const failed = await prisma.syncOutbox.count({
+    where: { status: "FAILED" },
+  });
+
+  const lastFailed = await prisma.syncOutbox.findFirst({
+    where: { status: "FAILED" },
+    orderBy: { createdAt: "desc" },
+    select: { lastError: true, createdAt: true },
+  });
+
+  res.json({
+    pending,
+    failed,
+    lastError: lastFailed?.lastError ?? null,
+    lastErrorAt: lastFailed?.createdAt ?? null,
+  });
+});
+
+app.use("/sync", (req, res, next) => {
+  const key = req.header("x-sync-key");
+  if (!API_KEY || key !== API_KEY) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  next();
+});
+
+// ───── USER MANAGEMENT ─────
+
+app.get("/users", async (_req, res) => {
+  const users = await listUsers();
+  res.json(users);
+});
+
+app.post("/users", async (req, res) => {
+  try {
+    const user = await createUser(req.body);
+    res.json(user);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/users/login", async (req, res) => {
+  try {
+    const user = await loginUser(req.body);
+    res.json(user);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/users/:id", async (req, res) => {
+  const user = await updateUser(req.params.id, req.body);
+  res.json(user);
+});
+
+app.patch("/users/:id/active", async (req, res) => {
+  const user = await setUserActive(
+    req.params.id,
+    !!req.body.isActive
+  );
+  res.json(user);
+});
+
+app.delete("/users/:id", async (req, res) => {
+  await deleteUser(req.params.id);
+  res.json({ message: "User deleted" });
+});
+
+// ───── SETTINGS MANAGEMENT ─────
+
+app.get("/settings", async (_req, res) => {
+  const list = await getAllSettings();
+
+  const normalized = list.map((s) => ({
+    key: s.key,
+    value: normalizeSetting(s.key as SettingKey, s.value),
+  }));
+
+  res.json(normalized);
+});
+
+app.get("/settings/:key", async (req, res) => {
+  const key = req.params.key as SettingKey;
+
+  if (!(key in SETTINGS_DEFAULTS)) {
+    return res.status(400).json({
+      error: "Unknown setting key",
+    });
+  }
+
+  const defaultValue = SETTINGS_DEFAULTS[key];
+  const value = await getSetting(key, defaultValue);
+
+  res.json(value);
+});
+
+app.patch("/settings/:key", async (req, res) => {
+  const key = req.params.key as SettingKey;
+
+  if (!(key in SETTINGS_DEFAULTS)) {
+    return res.status(400).json({ error: "Unknown setting key" });
+  }
+
+  const incomingValue = req.body.value ?? SETTINGS_DEFAULTS[key];
+
+  if (key === "standardParcel") {
+    const sp = incomingValue as {
+      enabled: boolean;
+      percent: number;
+      minimum: number;
+    };
+
+    if (sp?.enabled === true) {
+      await updateSetting("parcelPriceInclusive", false);
+    }
+  }
+
+  if (key === "parcelPriceInclusive") {
+    if (incomingValue === true) {
+      await updateSetting("standardParcel", {
+        enabled: false,
+        percent: 0,
+        minimum: 0,
+      });
+    }
+  }
+
+  const updated = await updateSetting(key, incomingValue);
+
+  res.json(updated.value);
+});
+
+app.post("/external/orders", async (req, res) => {
+  const key = req.headers["x-sync-key"];
+  if (key !== process.env.SYNC_API_KEY) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  try {
+    const order = await createExternalOrder(req.body);
+    res.json(order);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ───── RECIEPT MANAGEMENT ─────
+
+app.get("/billing/:billId/receipt", async (req, res) => {
+  await generateBillingReceipt(req.params.billId, res);
+});
+
+app.get("/order/:orderId/receipt", async (req, res) => {
+  await generateOrderReceipt(req.params.orderId, res);
+});
+
+// ───── AUTH GUARDS (GLOBAL) ─────
+
+app.use(attachUser);
+app.use(requireUser());
+app.use(posLockGuard);
+
+// ───── AUTH GUARDS (GLOBAL) ─────
+
+// ───── ORDER MANAGEMENT ─────
+
+app.post("/orders", async (req, res) => {
+  const { orderType, tableNo, qoType } = req.body;
+
+  if (!Object.values(ORDER_TYPES).includes(orderType)) {
+    return res.status(400).json({ error: "Invalid order type" });
+  }
+
+  const order = await createOrder({ orderType, tableNo, qoType });
+  res.json(order);
+});
+
+app.get("/orders/:orderId/with-bill", async (req, res) => {
+  try {
+    const data = await getOrderWithBill(req.params.orderId);
+    res.json(data);
+  } catch (e: any) {
+    res.status(404).json({ error: e.message });
+  }
+});
+
+app.patch("/orders/:orderId/delivery-complete", async (req, res) => {
+  try {
+    const order = await completeDeliveryOrder(req.params.orderId);
+    res.json(order);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/orders/:orderId/items", async (req, res) => {
+  const { orderId } = req.params;
+  const { menuItemId, qty } = req.body;
+
+  await assertPosEditableOrder(orderId);
+
+  if (!menuItemId || qty <= 0) {
+    return res.status(400).json({ error: "Invalid input" });
+  }
+
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    return res.status(404).json({ error: "Order not found" });
+  }
+
+  const parcelPriceInclusive = await getSetting<boolean>(
+    "parcelPriceInclusive",
+    SETTINGS_DEFAULTS.parcelPriceInclusive
+  );
+
+  const premiumPriceInclusive = await getSetting<boolean>(
+    "premiumPriceInclusive",
+    SETTINGS_DEFAULTS.premiumPriceInclusive
+  );
+
+  const menuItem = await prisma.menuItem.findUnique({
+    where: { id: menuItemId },
+  });
+
+  if (!menuItem) {
+    return res.status(400).json({ error: "Menu item not found" });
+  }
+
+  if (!menuItem.isEnabled) {
+    return res.status(400).json({ error: "Menu item is disabled" });
+  }
+
+  let finalPrice = menuItem.price;
+
+  if (
+    order.orderType === "QO" &&
+    order.qoType === "PARCEL" &&
+    parcelPriceInclusive
+  ) {
+    finalPrice = menuItem.parcelPrice ?? menuItem.price;
+  }
+
+  else if (
+    order.orderType === "DINE_IN" &&
+    order.tableNo &&
+    premiumPriceInclusive
+  ) {
+    const table = await prisma.table.findFirst({
+      where: { name: order.tableNo },
+    });
+
+    if (table?.isPremium) {
+      finalPrice = menuItem.premiumPrice ?? menuItem.price;
+    }
+  }
+
+  const item = await addItemToOrder({
+    orderId,
+    menuItemId,
+    qty,
+    price: finalPrice,
+  });
+
+  res.json(item);
+});
+
+app.patch("/orders/items/:orderItemId/qty", async (req, res) => {
+  const { orderItemId } = req.params;
+  const { delta } = req.body;
+
+  if (![1, -1].includes(delta)) {
+    return res.status(400).json({ error: "Invalid delta" });
+  }
+
+  try {
+    const orderItem = await prisma.orderItem.findUnique({
+      where: { id: orderItemId },
+      include: {
+        menuItem: true,
+      },
+    });
+
+    if (!orderItem) {
+      return res.status(404).json({ error: "Order item not found" });
+    }
+
+    if (!orderItem.menuItem.isEnabled) {
+      return res.status(400).json({ error: "Menu item is disabled" });
+    }
+
+    const result = await updateOrderItemQty({
+      orderItemId,
+      delta,
+    });
+
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/orders/items/:orderItemId", async (req, res) => {
+  const { orderItemId } = req.params;
+
+  try {
+    const orderItem = await prisma.orderItem.findUnique({
+      where: { id: orderItemId },
+    });
+
+    if (!orderItem) {
+      return res.status(404).json({ error: "Order item not found" });
+    }
+
+    await assertPosEditableOrder(orderItem.orderId);
+
+    await prisma.orderItem.delete({
+      where: { id: orderItemId },
+    });
+
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/orders/:orderId/items", async (req, res) => {
+  const { orderId } = req.params;
+
+  try {
+    await assertPosEditableOrder(orderId);
+
+    await prisma.orderItem.deleteMany({
+      where: { orderId },
+    });
+
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/orders/:orderId/status", async (req, res) => {
+  const { orderId } = req.params;
+  const { status } = req.body;
+
+  try {
+    const order = await updateOrderStatus(orderId, status);
+    res.json(order);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/orders/:orderId/override-complete", async (req, res) => {
+  const { orderId } = req.params;
+  const { reason } = req.body;
+
+  try {
+    const order = await overrideCompleteOrder(orderId, reason);
+    res.json(order);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get("/orders/by-table/:tableNo", async (req, res) => {
+  const { tableNo } = req.params;
+
+  const order = await prisma.order.findFirst({
+    where: {
+      tableNo,
+      status: { not: "CANCELLED" },
+    },
+    orderBy: { createdAt: "desc" },
+    include: { items: true },
+  });
+
+  res.json(order ?? null);
+});
+
+app.get("/orders/:orderId/bill", async (req, res) => {
+  const { orderId } = req.params;
+
+  try {
+    const bill = await prisma.bill.findFirst({
+      where: {
+        orderId,
+        status: { not: "CANCELLED" },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    if (!bill) return res.json(null);
+
+    const recalculated = await recalculateBill(bill.id);
+
+    res.json(recalculated);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/orders/:orderId/cancel", async (req, res) => {
+  const { orderId } = req.params;
+  const { reason } = req.body;
+
+  try {
+    const o = await cancelOrder(orderId, reason);
+    res.json(o);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get("/orders/today", async (_req, res) => {
+  const now = new Date();
+
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const yesterdayStart = new Date(todayStart);
+  yesterdayStart.setDate(yesterdayStart.getDate() - 1);
+
+  const orders = await prisma.order.findMany({
+    where: {
+      createdAt: {
+        gte: yesterdayStart,
+        lt: now,
+      },
+    },
+    include: {
+      items: true,
+    },
+  });
+
+  const isToday = (d: Date) => d >= todayStart;
+
+  const todayOrders = orders
+    .filter(o => isToday(o.createdAt))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+
+  const yesterdayOrders = orders
+    .filter(
+      o =>
+        !isToday(o.createdAt) &&
+        !["COMPLETED", "CANCELLED"].includes(o.status)
+    )
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+
+  const sorted = [...todayOrders, ...yesterdayOrders];
+
+  /*
+  ─────────────────────────────────────────────
+  SEQUENCE COUNTER LOGIC DISABLED
+  ─────────────────────────────────────────────
+
+  const todayCounters: Record<string, number> = {
+    DINE_IN: 0,
+    QO: 0,
+    DELIVERY: 0,
+  };
+
+  const yesterdayCounters: Record<string, number> = {
+    DINE_IN: 0,
+    QO: 0,
+    DELIVERY: 0,
+  };
+
+  const result = sorted.map(order => {
+    if (isToday(order.createdAt)) {
+      todayCounters[order.orderType]++;
+      return {
+        ...order,
+        sequence: todayCounters[order.orderType],
+      };
+    } else {
+      yesterdayCounters[order.orderType]++;
+      return {
+        ...order,
+        sequence: `H${yesterdayCounters[order.orderType]}`,
+      };
+    }
+  });
+
+  res.json(result);
+  */
+
+  res.json(sorted);
+});
+
+// ───── BILL MANAGEMENT ─────
+
+app.post("/orders/:orderId/bill", async (req, res) => {
+  const { orderId } = req.params;
+
+  try {
+    const bill = await createBillFromOrder(orderId);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/bills/:billId/payments", async (req, res) => {
+  const { billId } = req.params;
+  const { amount, mode } = req.body;
+
+  try {
+    const payment = await addPayment(billId, amount, mode);
+    res.json(payment);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/bills/:billId/print", async (req, res) => {
+  const { billId } = req.params;
+  res.json({ status: "PRINT_REQUESTED" });
+  printReceipt({ billId }).catch(console.error);
+});
+
+app.post("/bills/:billId/cancel", async (req, res) => {
+  const { billId } = req.params;
+  const { reason } = req.body;
+
+  try {
+    const b = await cancelBill(billId, reason);
+    res.json(b);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ───── BILL ADDON MANAGEMENT ─────
+
+app.post("/bills/:billId/addons", async (req, res) => {
+  const { billId } = req.params;
+  const { typeId } = req.body;
+
+  try {
+    const bill = await addAddonToBill(billId, typeId);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/bills/addons/:addonId", async (req, res) => {
+  const { addonId } = req.params;
+
+  try {
+    const bill = await removeAddonFromBill(addonId);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/bills/addons/:addonId", async (req, res) => {
+  const { addonId } = req.params;
+  const { quantity } = req.body;
+
+  try {
+    const bill = await setAddonQuantity(addonId, quantity);
+    res.json(bill);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/bills/:billId/addons", async (req, res) => {
+  const { billId } = req.params;
+  const { typeId, delta } = req.body;
+
+  try {
+    if (!typeId || typeof delta !== "number") {
+      return res.status(400).json({ error: "typeId and delta required" });
+    }
+
+    const existing = await prisma.billAddon.findFirst({
+      where: { billId, typeId },
+    });
+
+    if (!existing && delta < 0) {
+      return res.json({ ok: true });
+    }
+
+    if (!existing && delta > 0) {
+      const type = await prisma.addonType.findUnique({
+        where: { id: typeId },
+      });
+      if (!type) throw new Error("Addon type not found");
+
+      await prisma.billAddon.create({
+        data: {
+          billId,
+          typeId,
+          quantity: 1,
+          amount: type.amount,
+        },
+      });
+    }
+
+    if (existing) {
+      const newQty = existing.quantity + delta;
+
+      if (newQty <= 0) {
+        await prisma.billAddon.delete({
+          where: { id: existing.id },
+        });
+      } else {
+        await prisma.billAddon.update({
+          where: { id: existing.id },
+          data: { quantity: newQty },
+        });
+      }
+    }
+
+    const updated = await recalculateBill(billId);
+    res.json(updated);
+
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ───── ADDON TYPES MANAGEMENT ─────
+
+app.get("/addon-types", async (_req, res) => {
+  try {
+    const list = await getAddonTypes();
+    res.json(list);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get("/addon-types/all", async (_req, res) => {
+  try {
+    const list = await getAllAddonTypes();
+    res.json(list);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.post("/addon-types", async (req, res) => {
+  try {
+    const { name, amount } = req.body;
+
+    const addon = await createAddonType(name, Number(amount));
+    res.json(addon);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/addon-types/reorder", async (req, res) => {
+  try {
+    await reorderAddonTypes(req.body);
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.patch("/addon-types/:id", async (req, res) => {
+  try {
+    const addon = await updateAddonType(req.params.id, req.body);
+    res.json(addon);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.delete("/addon-types/:id", async (req, res) => {
+  try {
+    await deleteAddonType(req.params.id);
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ───── MENU CATEGORY MANAGEMENT ─────
+
+app.post("/categories", async (req, res) => {
+  try {
+    const { name } = req.body;
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({ error: "Name required" });
+    }
+
+    const existing = await prisma.category.findUnique({
+      where: { name: name.trim() },
+    });
+
+    if (existing) {
+      return res.status(400).json({ error: "Category already exists" });
+    }
+
+    const category = await prisma.category.create({
+      data: { name: name.trim() },
+    });
+
+    res.json(category);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to create category" });
+  }
+});
+
+app.get("/categories", async (_req, res) => {
+  try {
+    const categories = await prisma.category.findMany({
+      where: { isActive: true },
+      orderBy: { name: "asc" },
+    });
+
+    res.json(categories);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch categories" });
+  }
+});
+
+app.put("/categories/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, isActive } = req.body;
+
+    const updated = await prisma.category.update({
+      where: { id },
+      data: {
+        ...(name !== undefined && { name: name.trim() }),
+        ...(isActive !== undefined && { isActive }),
+      },
+    });
+
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to update category" });
+  }
+});
+
+app.delete("/categories/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const usageCount = await prisma.menuItem.count({
+      where: { categoryId: id, isActive: true },
+    });
+
+    if (usageCount > 0) {
+      return res.status(400).json({
+        error: "Cannot delete category. It is used by menu items.",
+      });
+    }
+
+    await prisma.category.update({
+      where: { id },
+      data: { isActive: false },
+    });
+
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to delete category" });
+  }
+});
+
+// ───── MENU MANAGEMENT ─────
+
+app.post("/menu/items", async (req, res) => {
+  const {
+    name,
+    price,
+    parcelPrice,
+    premiumPrice,
+    session,
+    categoryId,
+    isEnabled = true,
+  } = req.body;
+
+  if (!name || price <= 0 || !session || !categoryId) {
+    return res.status(400).json({ error: "Invalid input" });
+  }
+
+  const category = await prisma.category.findUnique({
+    where: { id: categoryId },
+  });
+
+  if (!category || !category.isActive) {
+    return res.status(400).json({ error: "Invalid category" });
+  }
+
+  const lastItem = await prisma.menuItem.findFirst({
+    orderBy: { serialNo: "desc" },
+    select: { serialNo: true },
+  });
+
+  const nextSerialNo = lastItem ? lastItem.serialNo + 1 : 1;
+  const finalParcelPrice = parcelPrice !== undefined ? parcelPrice : price;
+  const finalPremiumPrice = premiumPrice !== undefined ? premiumPrice : price;
+
+  const item = await prisma.menuItem.create({
+    data: {
+      serialNo: nextSerialNo,
+      name: name.trim(),
+      price,
+      parcelPrice: finalParcelPrice,
+      premiumPrice: finalPremiumPrice,
+      session,
+      isEnabled,
+      categoryId,
+    },
+    include: { category: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_MENU_ITEM",
+      entityId: item.id,
+      reason: `Menu item created: ${item.name} (#${item.serialNo})`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "CREATE",
+    payload: item,
+  });
+
+  res.json(item);
+});
+
+app.patch("/menu/items/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, price, parcelPrice, premiumPrice, session, categoryId } = req.body;
+
+  const existing = await prisma.menuItem.findUnique({
+    where: { id },
+  });
+
+  if (!existing) {
+    return res.status(404).json({ error: "Menu item not found" });
+  }
+
+  if (categoryId !== undefined) {
+    const category = await prisma.category.findUnique({
+      where: { id: categoryId },
+    });
+
+    if (!category || !category.isActive) {
+      return res.status(400).json({ error: "Invalid category" });
+    }
+  }
+
+  let updatedParcelPrice = existing.parcelPrice;
+
+  if (price !== undefined) {
+    if (existing.parcelPrice === existing.price) {
+      updatedParcelPrice = price;
+    }
+  }
+
+  if (parcelPrice !== undefined) {
+    updatedParcelPrice = parcelPrice;
+  }
+
+  let updatedPremiumPrice = existing.premiumPrice;
+
+  if (price !== undefined) {
+    if (existing.premiumPrice === existing.price) {
+      updatedPremiumPrice = price;
+    }
+  }
+
+  if (premiumPrice !== undefined) {
+    updatedPremiumPrice = premiumPrice;
+  }
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: {
+      ...(name !== undefined && { name: name.trim() }),
+      ...(price !== undefined && { price }),
+      ...(session !== undefined && { session }),
+      ...(categoryId !== undefined && { categoryId }),
+      parcelPrice: updatedParcelPrice,
+      premiumPrice: updatedPremiumPrice,
+    },
+    include: { category: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_MENU_ITEM",
+      entityId: item.id,
+      reason: `Menu item updated: ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "UPDATE",
+    payload: item,
+  });
+
+  res.json(item);
+});
+
+app.patch("/menu/items/:id/enable", async (req, res) => {
+  const { id } = req.params;
+  const { isEnabled } = req.body;
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: { isEnabled },
+    include: { category: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: isEnabled ? "ENABLE_MENU_ITEM" : "DISABLE_MENU_ITEM",
+      entityId: item.id,
+      reason: `${isEnabled ? "Enabled" : "Disabled"} ${item.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: isEnabled ? "ENABLE" : "DISABLE",
+    payload: item,
+  });
+
+  res.json(item);
+});
+
+app.patch("/menu/items/:id/sessionOverride", async (req, res) => {
+  const { id } = req.params;
+  const { sessionOverride } = req.body;
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: { sessionOverride },
+    include: { category: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_MENU_ITEM_SESSION_OVERRIDE",
+      entityId: item.id,
+      reason: `Session override updated`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "UPDATE_SESSION_OVERRIDE",
+    payload: item,
+  });
+
+  res.json(item);
+});
+
+app.get("/menu/items", async (_req, res) => {
+  await autoSwitchSession().catch(() => {});
+
+  const activeSession = await prisma.session.findFirst({
+    where: { isActive: true },
+  });
+
+  const where: any = {
+    isEnabled: true,
+    isActive: true,
+  };
+
+  if (activeSession) {
+    where.OR = [
+      { session: activeSession.name },
+      { sessionOverride: true },
+    ];
+  }
+
+  const items = await prisma.menuItem.findMany({
+    where,
+    orderBy: { name: "asc" },
+    include: { category: true },
+  });
+
+  res.json(items);
+});
+
+app.get("/menu/items/all", async (_req, res) => {
+  const items = await prisma.menuItem.findMany({
+    where: { isActive: true },
+    orderBy: { serialNo: "asc" },
+    include: { category: true },
+  });
+
+  res.json(items);
+});
+
+app.delete("/menu/items/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const item = await prisma.menuItem.update({
+    where: { id },
+    data: {
+      isActive: false,
+      isEnabled: false,
+    },
+    include: { category: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "DELETE_MENU_ITEM",
+      entityId: item.id,
+      reason: `Menu item soft deleted`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "MENU_ITEM",
+    entityId: item.id,
+    action: "DELETE",
+    payload: item,
+  });
+
+  res.json({
+    message: "Menu item disabled (soft deleted)",
+    item,
+  });
+});
+
+app.get("/external/menu-map", async (_req, res) => {
+  const data = await getExternalMenuMappings();
+  res.json(data);
+});
+
+app.post("/external/menu-map", async (req, res) => {
+  const { menuItemId, platform, externalItemIds } = req.body;
+
+  if (!menuItemId || !platform || !Array.isArray(externalItemIds)) {
+    return res.status(400).json({
+      error: "Invalid payload",
+    });
+  }
+
+  try {
+    const result = await saveExternalMenuMapping({
+      menuItemId,
+      platform,
+      externalItemIds,
+    });
+
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({
+      error: e.message,
+    });
+  }
+});
+
+// ───── SESSION MANAGEMENT ─────
+
+app.get("/sessions/current", async (_req, res) => {
+  const session = await prisma.session.findFirst({
+    where: { isActive: true, isDeleted: false },
+  });
+
+  res.json(session);
+});
+
+app.get("/sessions/all", async (_req, res) => {
+  const sessions = await prisma.session.findMany({
+    where: { isDeleted: false },
+    orderBy: { createdAt: "asc" },
+  });
+
+  res.json(sessions);
+});
+
+app.get("/sessions", async (_req, res) => {
+  const sessions = await prisma.session.findMany({
+    where: { isDeleted: false },
+    orderBy: { createdAt: "asc" },
+  });
+
+  res.json(sessions);
+});
+
+app.post("/sessions", async (req, res) => {
+  const { name, startTime, endTime } = req.body;
+
+  if (await isAutoSessionEnabled()) {
+    return res.status(403).json({
+      error:
+        "Auto session is enabled, Please disable it to create/edit manual sessions",
+    });
+  }
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Session name required",
+    });
+  }
+
+  if (
+    (startTime && !/^\d{2}:\d{2}$/.test(startTime)) ||
+    (endTime && !/^\d{2}:\d{2}$/.test(endTime))
+  ) {
+    return res.status(400).json({
+      error: "Invalid time format (HH:mm required)",
+    });
+  }
+
+  if (startTime && endTime && startTime === endTime) {
+    return res.status(400).json({
+      error: "Start time and end time cannot be same",
+    });
+  }
+
+  if (startTime && endTime) {
+    const conflict = await hasSessionConflict(null, startTime, endTime);
+
+    if (conflict) {
+      return res.status(400).json({
+        error: `Session timing conflicts with "${conflict.name}" (${conflict.startTime} - ${conflict.endTime})`,
+      });
+    }
+  }
+
+  try {
+    const session = await prisma.session.create({
+      data: {
+        name: name.trim(),
+        ...(startTime && { startTime }),
+        ...(endTime && { endTime }),
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        action: "CREATE_SESSION",
+        entityId: session.id,
+        reason: `Session created: ${session.name}`,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+
+    await pushOutbox({
+      entityType: "SESSION",
+      entityId: session.id,
+      action: "CREATE",
+      payload: session,
+    });
+
+    res.json(session);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Session already exists",
+      });
+    }
+
+    res.status(500).json({
+      error: "Failed to create session",
+    });
+  }
+});
+
+app.patch("/sessions/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, startTime, endTime } = req.body;
+
+  if (await isAutoSessionEnabled()) {
+    return res.status(403).json({
+      error:
+        "Auto session is enabled, Please disable it to create/edit manual sessions",
+    });
+  }
+
+  const existing = await prisma.session.findUnique({
+    where: { id },
+  });
+
+  if (!existing || existing.isDeleted) {
+    return res.status(404).json({
+      error: "Session not found",
+    });
+  }
+
+  if (existing.isActive) {
+    return res.status(400).json({
+      error: "Cannot edit active session",
+    });
+  }
+
+  if (name !== undefined && !name.trim()) {
+    return res.status(400).json({
+      error: "Session name required",
+    });
+  }
+
+  if (
+    (startTime !== undefined && !/^\d{2}:\d{2}$/.test(startTime)) ||
+    (endTime !== undefined && !/^\d{2}:\d{2}$/.test(endTime))
+  ) {
+    return res.status(400).json({
+      error: "Invalid time format (HH:mm required)",
+    });
+  }
+
+  if (
+    startTime !== undefined &&
+    endTime !== undefined &&
+    startTime === endTime
+  ) {
+    return res.status(400).json({
+      error: "Start time and end time cannot be same",
+    });
+  }
+
+  if (startTime !== undefined && endTime !== undefined) {
+    const conflict = await hasSessionConflict(id, startTime, endTime);
+
+    if (conflict) {
+      return res.status(400).json({
+        error: `Session timing conflicts with "${conflict.name}" (${conflict.startTime} - ${conflict.endTime})`,
+      });
+    }
+  }
+
+  const session = await prisma.session.update({
+    where: { id },
+    data: {
+      ...(name !== undefined && { name: name.trim() }),
+      ...(startTime !== undefined && { startTime }),
+      ...(endTime !== undefined && { endTime }),
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_SESSION",
+      entityId: session.id,
+      reason: `Session updated: ${session.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: session.id,
+    action: "UPDATE",
+    payload: session,
+  });
+
+  res.json(session);
+});
+
+app.delete("/sessions/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const session = await prisma.session.findUnique({
+    where: { id },
+  });
+
+  if (!session || session.isDeleted) {
+    return res.status(404).json({
+      error: "Session not found",
+    });
+  }
+
+  if (session.isActive) {
+    return res.status(400).json({
+      error: "Cannot delete active session",
+    });
+  }
+
+  const deleted = await prisma.session.update({
+    where: { id },
+    data: { isDeleted: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "DELETE_SESSION",
+      entityId: deleted.id,
+      reason: `Session deleted: ${deleted.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: deleted.id,
+    action: "DELETE",
+    payload: deleted,
+  });
+
+  res.json({
+    message: "Session deleted (soft)",
+    session: deleted,
+  });
+});
+
+app.post("/sessions/switch", async (req, res) => {
+  const { name } = req.body;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Session name required",
+    });
+  }
+
+  const existing = await prisma.session.findUnique({
+    where: { name: name.trim() },
+  });
+
+  if (existing?.isDeleted) {
+    return res.status(400).json({
+      error: "Cannot activate deleted session",
+    });
+  }
+
+  await prisma.session.updateMany({
+    where: { isActive: true },
+    data: { isActive: false },
+  });
+
+  const session = await prisma.session.upsert({
+    where: { name: name.trim() },
+    update: { isActive: true },
+    create: {
+      name: name.trim(),
+      isActive: true,
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "SWITCH_SESSION",
+      entityId: session.id,
+      reason: `Session activated: ${session.name}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: session.id,
+    action: "ACTIVATE",
+    payload: session,
+  });
+
+  res.json(session);
+});
+
+app.post("/sessions/deactivate-all", async (_req, res) => {
+  const result = await prisma.session.updateMany({
+    where: { isActive: true },
+    data: { isActive: false },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "DEACTIVATE_ALL_SESSIONS",
+      entityId: "ALL",
+      reason: `All sessions deactivated (${result.count})`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "SESSION",
+    entityId: "ALL",
+    action: "DEACTIVATE_ALL",
+    payload: { count: result.count },
+  });
+
+  res.json({
+    message: "All sessions deactivated",
+    deactivatedCount: result.count,
+  });
+});
+
+// ───── TABLE MANAGEMENT ─────
+
+app.post("/tables", async (req, res) => {
+  const { name, capacity, isPremium, categoryId } = req.body;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Table name required",
+    });
+  }
+
+  try {
+    const cleanCategoryId =
+      categoryId && typeof categoryId === "string" && categoryId.trim() !== ""
+        ? categoryId
+        : null;
+
+    if (cleanCategoryId) {
+      const category = await prisma.tableCategory.findUnique({
+        where: { id: cleanCategoryId },
+      });
+
+      if (!category || !category.isActive) {
+        return res.status(400).json({
+          error: "Invalid or inactive category",
+        });
+      }
+    }
+
+    const table = await prisma.table.create({
+      data: {
+        name: name.trim(),
+        capacity,
+        isPremium: isPremium ?? false,
+        categoryId: cleanCategoryId,
+      },
+      include: {
+        category: true,
+      },
+    });
+
+    return res.json(table);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Table name already exists",
+      });
+    }
+
+    console.error("Create table failed", err);
+    return res.status(500).json({
+      error: "Failed to create table",
+    });
+  }
+});
+
+app.patch("/tables/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, capacity, isPremium, categoryId } = req.body;
+
+  const existing = await prisma.table.findUnique({
+    where: { id },
+  });
+
+  if (!existing) {
+    return res.status(404).json({
+      error: "Table not found",
+    });
+  }
+
+  try {
+    let cleanCategoryId = undefined;
+
+    if (categoryId !== undefined) {
+      cleanCategoryId =
+        categoryId &&
+        typeof categoryId === "string" &&
+        categoryId.trim() !== ""
+          ? categoryId
+          : null;
+
+      if (cleanCategoryId !== null) {
+        const category = await prisma.tableCategory.findUnique({
+          where: { id: cleanCategoryId },
+        });
+
+        if (!category || !category.isActive) {
+          return res.status(400).json({
+            error: "Invalid or inactive category",
+          });
+        }
+      }
+    }
+
+    const table = await prisma.table.update({
+      where: { id },
+      data: {
+        ...(name && { name: name.trim() }),
+        ...(capacity !== undefined && { capacity }),
+        ...(isPremium !== undefined && { isPremium }),
+        ...(cleanCategoryId !== undefined && {
+          categoryId: cleanCategoryId,
+        }),
+      },
+      include: {
+        category: true,
+      },
+    });
+
+    res.json(table);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Table name already exists",
+      });
+    }
+
+    console.error("Update table failed", err);
+    res.status(500).json({
+      error: "Failed to update table",
+    });
+  }
+});
+
+app.delete("/tables/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const existing = await prisma.table.findUnique({
+    where: { id },
+  });
+
+  if (!existing) {
+    return res.status(404).json({ error: "Table not found" });
+  }
+
+  if (existing.status !== "FREE") {
+    return res.status(400).json({
+      error: "Only FREE tables can be deleted",
+    });
+  }
+
+  const table = await prisma.table.update({
+    where: { id },
+    data: {
+      isActive: false,
+      status: "MAINTENANCE",
+    },
+    include: {
+      category: true,
+    },
+  });
+
+  res.json({
+    message: "Table deactivated (soft delete)",
+    table,
+  });
+});
+
+app.patch("/tables/:id/enable", async (req, res) => {
+  const { id } = req.params;
+  const { isActive } = req.body;
+
+  const table = await prisma.table.update({
+    where: { id },
+    data: { isActive },
+    include: {
+      category: true,
+    },
+  });
+
+  res.json(table);
+});
+
+app.get("/tables", async (_req, res) => {
+  const tables = await prisma.table.findMany({
+    where: { isActive: true },
+    include: {
+      category: true,
+    },
+  });
+
+  tables.sort((a, b) => {
+    const na = parseInt(a.name.replace(/\D/g, ""), 10);
+    const nb = parseInt(b.name.replace(/\D/g, ""), 10);
+    return na - nb;
+  });
+
+  res.json(tables);
+});
+
+app.get("/tables/all", async (_req, res) => {
+  const tables = await prisma.table.findMany({
+    include: {
+      category: true,
+    },
+  });
+
+  tables.sort((a, b) => {
+    const aNum = parseInt(a.name.replace(/\D/g, ""), 10);
+    const bNum = parseInt(b.name.replace(/\D/g, ""), 10);
+
+    if (isNaN(aNum) || isNaN(bNum)) {
+      return a.name.localeCompare(b.name);
+    }
+
+    return aNum - bNum;
+  });
+
+  res.json(tables);
+});
+
+app.patch("/tables/:id/status", async (req, res) => {
+  const { id } = req.params;
+  const { status } = req.body;
+
+  const allowedStatuses = [
+    "FREE",
+    "OCCUPIED",
+    "BILLING",
+    "MAINTENANCE",
+  ];
+
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).json({
+      error: "Invalid status",
+    });
+  }
+
+  const table = await prisma.table.findUnique({
+    where: { id },
+  });
+
+  if (!table) {
+    return res.status(404).json({
+      error: "Table not found",
+    });
+  }
+
+  if (!table.isActive) {
+    return res.status(400).json({
+      error: "Inactive table cannot change status",
+    });
+  }
+
+  if (
+    status === "MAINTENANCE" &&
+    table.status !== "FREE"
+  ) {
+    return res.status(400).json({
+      error: "Only FREE tables can be put into maintenance",
+    });
+  }
+
+  if (
+    status === "FREE" &&
+    table.status === "BILLING"
+  ) {
+    return res.status(400).json({
+      error: "Complete billing before freeing table",
+    });
+  }
+
+  const updatedTable = await prisma.table.update({
+    where: { id },
+    data: { status },
+    include: {
+      category: true,
+    },
+  });
+
+  res.json(updatedTable);
+});
+
+// ───── TABLE CATEGORY MANAGEMENT ─────
+
+app.post("/table-categories", async (req, res) => {
+  const { name } = req.body;
+
+  if (!name || !name.trim()) {
+    return res.status(400).json({
+      error: "Category name required",
+    });
+  }
+
+  try {
+    const category = await prisma.tableCategory.create({
+      data: {
+        name: name.trim(),
+      },
+    });
+
+    res.json(category);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Category already exists",
+      });
+    }
+
+    console.error("Create table category failed", err);
+    res.status(500).json({
+      error: "Failed to create category",
+    });
+  }
+});
+
+app.get("/table-categories", async (_req, res) => {
+  const categories = await prisma.tableCategory.findMany({
+    where: { isActive: true },
+    orderBy: { name: "asc" },
+  });
+
+  res.json(categories);
+});
+
+app.delete("/table-categories/:id", async (req, res) => {
+  const { id } = req.params;
+
+  const category = await prisma.tableCategory.update({
+    where: { id },
+    data: { isActive: false },
+  });
+
+  res.json(category);
+});
+
+app.patch("/table-categories/:id", async (req, res) => {
+  const { id } = req.params;
+  const { name, isActive } = req.body;
+
+  const existing = await prisma.tableCategory.findUnique({
+    where: { id },
+  });
+
+  if (!existing) {
+    return res.status(404).json({
+      error: "Category not found",
+    });
+  }
+
+  if (isActive === false) {
+    const tablesUsing = await prisma.table.count({
+      where: {
+        categoryId: id,
+        isActive: true,
+      },
+    });
+
+    if (tablesUsing > 0) {
+      return res.status(400).json({
+        error: "Cannot disable category. Tables are still assigned.",
+      });
+    }
+  }
+
+  try {
+    const updated = await prisma.tableCategory.update({
+      where: { id },
+      data: {
+        ...(name && { name: name.trim() }),
+        ...(isActive !== undefined && { isActive }),
+      },
+    });
+
+    res.json(updated);
+  } catch (err: any) {
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        error: "Category name already exists",
+      });
+    }
+
+    res.status(500).json({
+      error: "Failed to update category",
+    });
+  }
+});
+
+// ───── KITCHEN MANAGEMENT ─────
+
+app.post("/kitchen/send/:orderId", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.json({ skipped: true });
+  }
+
+  const { orderId } = req.params;
+
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { items: true },
+  });
+
+  if (!order) {
+    return res.status(404).json({ error: "Order not found" });
+  }
+
+  const previousKitchenItems = await prisma.kitchenItem.findMany({
+    where: { kitchen: { orderId } },
+    select: { orderItemId: true, qty: true },
+  });
+
+  const sentQtyMap = new Map<string, number>();
+  for (const item of previousKitchenItems) {
+    sentQtyMap.set(
+      item.orderItemId,
+      (sentQtyMap.get(item.orderItemId) ?? 0) + item.qty
+    );
+  }
+
+  const deltaItems: { orderItemId: string; qty: number }[] = [];
+
+  for (const orderItem of order.items) {
+    const alreadySent = sentQtyMap.get(orderItem.id) ?? 0;
+    const delta = orderItem.qty - alreadySent;
+
+    if (delta > 0) {
+      deltaItems.push({
+        orderItemId: orderItem.id,
+        qty: delta,
+      });
+    }
+  }
+
+  if (deltaItems.length === 0) {
+    return res.json({ skipped: true });
+  }
+
+  const lastTicket = await prisma.kitchenTicket.findFirst({
+    where: { orderId },
+    orderBy: { seq: "desc" },
+  });
+
+  const ticket = await prisma.kitchenTicket.create({
+    data: {
+      orderId,
+      seq: (lastTicket?.seq ?? 0) + 1,
+      status: "OPEN",
+      isCapNotified: false,
+    },
+  });
+
+  await prisma.kitchenItem.createMany({
+    data: deltaItems.map((i) => ({
+      kitchenId: ticket.id,
+      orderItemId: i.orderItemId,
+      qty: i.qty,
+      status: "PENDING",
+    })),
+  });
+
+  await prisma.order.update({
+    where: { id: orderId },
+    data: { status: "CREATED" },
+  });
+
+  res.json({ ticketId: ticket.id });
+});
+
+app.get("/kitchen/orders", async (_req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.json([]);
+  }
+
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: {
+      status: "OPEN",
+      order: {
+        status: {
+          notIn: ["CANCELLED", "COMPLETED"],
+        },
+      },
+    },
+    include: {
+      order: true,
+      items: {
+        include: {
+          orderItem: {
+            include: {
+              menuItem: true,
+            },
+          },
+        },
+      },
+    },
+    orderBy: {
+      createdAt: "asc",
+    },
+  });
+
+  res.json(tickets);
+});
+
+app.patch("/kitchen/items/:id/status", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const { id } = req.params;
+  const { status } = req.body;
+
+  const allowed = ["PENDING", "PREPARING", "DONE", "CANCELLED"];
+
+  if (!allowed.includes(status)) {
+    return res.status(400).json({ error: "Invalid status" });
+  }
+
+  const item = await prisma.kitchenItem.update({
+    where: { id },
+    data: { status },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "UPDATE_KITCHEN_ITEM_STATUS",
+      entityId: item.id,
+      reason: `Kitchen item status changed to ${status}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  res.json(item);
+});
+
+app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({ error: "Kitchen module disabled" });
+  }
+
+  const { ticketId } = req.params;
+
+  const ticket = await prisma.kitchenTicket.findUnique({
+    where: { id: ticketId },
+    include: { items: true },
+  });
+
+  if (!ticket) {
+    return res.status(404).json({ error: "Ticket not found" });
+  }
+
+  await prisma.kitchenItem.updateMany({
+    where: {
+      kitchenId: ticket.id,
+      status: { notIn: ["DONE", "CANCELLED"] },
+    },
+    data: {
+      status: "DONE",
+    },
+  });
+
+  await prisma.kitchenTicket.update({
+    where: { id: ticket.id },
+    data: {
+      status: "COMPLETED",
+    },
+  });
+
+  const openTickets = await prisma.kitchenTicket.count({
+    where: {
+      orderId: ticket.orderId,
+      status: { not: "COMPLETED" },
+    },
+  });
+
+  await prisma.order.update({
+    where: { id: ticket.orderId },
+    data: {
+      status: openTickets === 0 ? "READY" : "CREATED",
+    },
+  });
+
+  res.json({
+    ticketId: ticket.id,
+    orderId: ticket.orderId,
+    forced: true,
+  });
+});
+
+app.patch("/kds/items/:menuItemId", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const { menuItemId } = req.params;
+  const { isEnabled } = req.body;
+
+  const item = await setItemAvailability(menuItemId, isEnabled);
+  res.json(item);
+});
+
+app.get("/kitchen/order/:orderId/summary", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.json({
+      orderId: req.params.orderId,
+      hasTicket: false,
+      totalItems: 0,
+      doneItems: 0,
+      pendingItems: 0,
+      isReady: true,
+      isCapNotified: false,
+    });
+  }
+
+  const { orderId } = req.params;
+
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: {
+      orderId,
+      status: { not: "CANCELLED" },
+    },
+    include: { items: true },
+    orderBy: { seq: "asc" },
+  });
+
+  if (tickets.length === 0) {
+    return res.json({
+      orderId,
+      hasTicket: false,
+      totalItems: 0,
+      doneItems: 0,
+      pendingItems: 0,
+      isReady: false,
+      isCapNotified: false,
+    });
+  }
+
+  const activeTickets = tickets.filter(
+    t => t.status !== "COMPLETED"
+  );
+
+  const activeItems = activeTickets.flatMap(t => t.items);
+
+  const pendingItems = activeItems.filter(
+    i => i.status === "PENDING" || i.status === "PREPARING"
+  ).length;
+
+  const doneItems = activeItems.filter(
+    i => i.status === "DONE"
+  ).length;
+
+  const activeTicket =
+    activeTickets[activeTickets.length - 1] ?? null;
+
+  res.json({
+    orderId,
+    hasTicket: true,
+    totalItems: activeItems.length,
+    doneItems,
+    pendingItems,
+    isReady: pendingItems === 0,
+    isCapNotified: activeTicket?.isCapNotified ?? false,
+  });
+});
+
+app.post("/kitchen/order/:orderId/notify-captain", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const { orderId } = req.params;
+
+  const ticket = await prisma.kitchenTicket.findFirst({
+    where: { orderId },
+    orderBy: { seq: "desc" },
+  });
+
+  if (!ticket) {
+    return res.status(404).json({
+      error: "No kitchen ticket found for order",
+    });
+  }
+
+  if (ticket.isCapNotified) {
+    return res.json({
+      orderId,
+      ticketId: ticket.id,
+      alreadyNotified: true,
+    });
+  }
+
+  await prisma.kitchenTicket.update({
+    where: { id: ticket.id },
+    data: { isCapNotified: true },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "NOTIFY_CAPTAIN",
+      entityId: ticket.id,
+      reason: "Captain notified from kitchen",
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  res.json({
+    orderId,
+    ticketId: ticket.id,
+    notified: true,
+  });
+});
+
+app.post("/kitchen/complete-all", async (_req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const tickets = await prisma.kitchenTicket.findMany({
+    where: { status: "OPEN" },
+  });
+
+  for (const ticket of tickets) {
+    await prisma.$transaction(async (tx) => {
+      await tx.kitchenItem.updateMany({
+        where: {
+          kitchenId: ticket.id,
+          status: { notIn: ["DONE", "CANCELLED"] },
+        },
+        data: { status: "DONE" },
+      });
+
+      await tx.kitchenTicket.update({
+        where: { id: ticket.id },
+        data: {
+          status: "COMPLETED",
+          isCapNotified: true,
+        },
+      });
+
+      await tx.order.update({
+        where: { id: ticket.orderId },
+        data: { status: "READY" },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          action: "FORCE_COMPLETE_KITCHEN_TICKET",
+          entityId: ticket.id,
+          reason: "Manual bulk completion",
+          performedByUserId: getCurrentUserId(),
+        },
+      });
+    });
+  }
+
+  res.json({
+    completedTickets: tickets.length,
+  });
+});
+
+app.post("/kitchen/ticket/:ticketId/cancel", async (req, res) => {
+  if (!(await isKitchenEnabled())) {
+    return res.status(403).json({
+      error: "Kitchen module disabled",
+    });
+  }
+
+  const { ticketId } = req.params;
+  const { reason } = req.body;
+
+  if (!reason) {
+    return res.status(400).json({
+      error: "Cancel reason required",
+    });
+  }
+
+  const ticket = await prisma.kitchenTicket.findUnique({
+    where: { id: ticketId },
+    include: { items: true },
+  });
+
+  if (!ticket) {
+    return res.status(404).json({
+      error: "Kitchen ticket not found",
+    });
+  }
+
+  if (ticket.status === "CANCELLED") {
+    return res.json({
+      ticketId,
+      alreadyCancelled: true,
+    });
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.kitchenItem.updateMany({
+      where: {
+        kitchenId: ticket.id,
+        status: { notIn: ["DONE", "CANCELLED"] },
+      },
+      data: {
+        status: "CANCELLED",
+      },
+    });
+
+    await tx.kitchenTicket.update({
+      where: { id: ticket.id },
+      data: {
+        status: "CANCELLED",
+      },
+    });
+
+    const openTickets = await tx.kitchenTicket.count({
+      where: {
+        orderId: ticket.orderId,
+        status: { notIn: ["COMPLETED", "CANCELLED"] },
+      },
+    });
+
+    await tx.order.update({
+      where: { id: ticket.orderId },
+      data: {
+        status: openTickets === 0 ? "CREATED" : "CREATED",
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        action: "CANCEL_KITCHEN_TICKET",
+        entityId: ticket.id,
+        reason,
+        performedByUserId: getCurrentUserId(),
+      },
+    });
+  });
+
+  res.json({
+    ticketId,
+    orderId: ticket.orderId,
+    cancelled: true,
+  });
+});
+
+// ───── REFUND MANAGEMENT ─────
+
+app.post("/orders/:orderId/refund", async (req, res) => {
+  try {
+    const refund = await refundOrder({
+      orderId: req.params.orderId,
+      billId: req.body.billId,
+      amount: req.body.amount,
+      mode: req.body.mode,
+      reason: req.body.reason,
+    });
+
+    res.json(refund);
+  } catch (e: any) {
+    res.status(400).json({
+      error: e.message ?? "Refund failed",
+    });
+  }
+});
+
+app.get("/orders/:orderId/refunds", async (req, res) => {
+  try {
+    const refunds = await prisma.refund.findMany({
+      where: {
+        orderId: req.params.orderId,
+      },
+      orderBy: {
+        createdAt: "asc",
+      },
+    });
+
+    res.json(refunds);
+  } catch (e: any) {
+    res.status(400).json({
+      error: e.message ?? "Failed to fetch refunds",
+    });
+  }
+});
+
+app.get("/refunds/history", async (req, res) => {
+  try {
+    const days =
+      req.query.days && Number(req.query.days) > 0
+        ? Number(req.query.days)
+        : 30;
+
+    const page =
+      req.query.page && Number(req.query.page) > 0
+        ? Number(req.query.page)
+        : 1;
+
+    const limit =
+      req.query.limit && Number(req.query.limit) > 0
+        ? Number(req.query.limit)
+        : 20;
+
+    const result = await getOrderHistoryForRefunds({
+      days,
+      page,
+      limit,
+    });
+
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// ───── DASHBOARD MANAGEMENT ─────
+
+app.post("/day-close", async (_req, res) => {
+  try {
+    const report = await closeDay(new Date());
+    res.json(report);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get("/dashboard/summary", async (_req, res) => {
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const bills = await prisma.bill.findMany({
+    where: {
+      createdAt: { gte: todayStart },
+      status: "PAID",
+    },
+  });
+
+  const salesSummary = bills.reduce(
+    (a, b) => {
+      a.gross += b.total;
+      a.net += b.total;
+      return a;
+    },
+    { gross: 0, refund: 0, net: 0, cash: 0, upi: 0, card: 0 }
+  );
+
+  const payments = await prisma.payment.findMany({
+    where: { createdAt: { gte: todayStart } },
+  });
+
+  payments.forEach(p => {
+    if (p.amount > 0) {
+      if (p.mode === "CASH") salesSummary.cash += p.amount;
+      if (p.mode === "UPI") salesSummary.upi += p.amount;
+      if (p.mode === "CARD") salesSummary.card += p.amount;
+    }
+  });
+
+  const refundsAgg = await prisma.refund.aggregate({
+    where: { createdAt: { gte: todayStart } },
+    _sum: { amount: true },
+  });
+
+  salesSummary.refund = refundsAgg._sum.amount ?? 0;
+  salesSummary.net -= salesSummary.refund;
+
+  const lastDayClose = await prisma.dayClose.findFirst({
+    orderBy: { date: "desc" },
+  });
+
+  const audits = await prisma.auditLog.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 30,
+  });
+
+  res.json({
+    date: todayStart,
+    sales: salesSummary,
+    lastDayClose,
+    audits,
+  });
+});
+
+app.get("/reports/day-closes", async (_req, res) => {
+  const list = await prisma.dayClose.findMany({
+    orderBy: { date: "desc" },
+  });
+  res.json(list);
+});
+
+app.get("/reports/sales", async (req, res) => {
+  const { from, to } = req.query as { from?: string; to?: string };
+
+  const where: any = { status: "PAID" };
+
+  if (from && to) {
+    where.createdAt = {
+      gte: new Date(from),
+      lte: new Date(to),
+    };
+  }
+
+  const bills = await prisma.bill.findMany({ where });
+
+  const summary = bills.reduce(
+    (a, b) => {
+      a.gross += b.total;
+      a.net += b.total;
+      return a;
+    },
+    { gross: 0, refund: 0, net: 0, cash: 0, upi: 0, card: 0 }
+  );
+
+  const refundWhere: any = {};
+  if (from && to) {
+    refundWhere.createdAt = {
+      gte: new Date(from),
+      lte: new Date(to),
+    };
+  }
+
+  const refundsAgg = await prisma.refund.aggregate({
+    where: refundWhere,
+    _sum: { amount: true },
+  });
+
+  summary.refund = refundsAgg._sum.amount ?? 0;
+  summary.net -= summary.refund;
+
+  res.json(summary);
+});
+
+app.get("/reports/audit", async (_req, res) => {
+  const logs = await prisma.auditLog.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 200,
+  });
+  res.json(logs);
+});
+
+// ───── REPORT MANAGEMENT ─────
+
+app.get("/reports/orders", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(200, Math.max(1, Number(req.query.pageSize ?? 50)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const whereOrders = {
+    createdAt: { gte: start, lt: end },
+  };
+
+  const [orders, totalOrders] = await prisma.$transaction([
+    prisma.order.findMany({
+      where: whereOrders,
+      orderBy: { createdAt: "desc" },
+      skip,
+      take: pageSize,
+      include: {
+        items: true,
+        bills: {
+          where: { status: "PAID" },
+        },
+      },
+    }),
+
+    prisma.order.count({ where: whereOrders }),
+  ]);
+
+  const data = orders.map((order) => {
+    const paidBill = order.bills[0] ?? null;
+
+    return {
+      ...order,
+      subtotal: paidBill?.subtotal ?? 0,
+      gstAmount: paidBill?.gstAmount ?? 0,
+      totalAmount: paidBill?.total ?? 0,
+    };
+  });
+
+  const billSummary = await prisma.bill.aggregate({
+    _sum: {
+      subtotal: true,
+      gstAmount: true,
+      total: true,
+    },
+    where: {
+      status: "PAID",
+      createdAt: { gte: start, lt: end },
+    },
+  });
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      totalOrders,
+      totalPages: Math.ceil(totalOrders / pageSize),
+    },
+    summary: {
+      subtotal: billSummary._sum.subtotal ?? 0,
+      gstAmount: billSummary._sum.gstAmount ?? 0,
+      totalSales: billSummary._sum.total ?? 0,
+    },
+    data,
+  });
+});
+
+app.get("/reports/order-items", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const where = {
+    order: {
+      createdAt: { gte: start, lt: end },
+    },
+  };
+
+  const [data, total] = await prisma.$transaction([
+    prisma.orderItem.findMany({
+      where,
+      skip,
+      take: pageSize,
+      orderBy: {
+        order: { createdAt: "desc" },
+      },
+      include: {
+        menuItem: {
+          select: { id: true, name: true },
+        },
+        order: {
+          select: {
+            id: true,
+            orderType: true,
+            status: true,
+            tableNo: true,
+            session: true,
+            createdAt: true,
+          },
+        },
+      },
+    }),
+
+    prisma.orderItem.count({ where }),
+  ]);
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+app.get("/reports/bills", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const where = {
+    createdAt: { gte: start, lt: end },
+  };
+
+  const [bills, total] = await prisma.$transaction([
+    prisma.bill.findMany({
+      where,
+      skip,
+      take: pageSize,
+      orderBy: { createdAt: "desc" },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderType: true,
+            status: true,
+            tableNo: true,
+            session: true,
+            createdAt: true,
+          },
+        },
+        payments: {
+          select: {
+            amount: true,
+            mode: true,
+            createdAt: true,
+          },
+        },
+      },
+    }),
+
+    prisma.bill.count({ where }),
+  ]);
+
+  const data = bills.map(b => {
+    const paidAmount = b.payments.reduce(
+      (sum, p) => sum + p.amount,
+      0
+    );
+
+    return {
+      billId: b.id,
+      billStatus: b.status,
+      billTotal: b.total,
+      paidAmount,
+      balance: b.total - paidAmount,
+      createdAt: b.createdAt,
+      order: b.order,
+      payments: b.payments,
+    };
+  });
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+app.get("/reports/payments", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const [data, total] = await prisma.$transaction([
+    prisma.payment.findMany({
+      where: {
+        createdAt: { gte: start, lt: end },
+      },
+      orderBy: { createdAt: "desc" },
+      skip,
+      take: pageSize,
+      include: {
+        bill: {
+          include: {
+            order: true,
+          },
+        },
+      },
+    }),
+
+    prisma.payment.count({
+      where: {
+        createdAt: { gte: start, lt: end },
+      },
+    }),
+  ]);
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+app.get("/reports/refunds", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const page = Math.max(1, Number(req.query.page ?? 1));
+  const pageSize = Math.min(500, Math.max(1, Number(req.query.pageSize ?? 100)));
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+  const skip = (page - 1) * pageSize;
+
+  const where = {
+    createdAt: { gte: start, lt: end },
+  };
+
+  const [refunds, total] = await prisma.$transaction([
+    prisma.refund.findMany({
+      where,
+      skip,
+      take: pageSize,
+      orderBy: { createdAt: "desc" },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderType: true,
+            status: true,
+            tableNo: true,
+            session: true,
+            createdAt: true,
+          },
+        },
+        bill: {
+          select: {
+            id: true,
+            total: true,
+            status: true,
+            createdAt: true,
+          },
+        },
+      },
+    }),
+
+    prisma.refund.count({ where }),
+  ]);
+
+  const data = refunds.map(r => ({
+    refundId: r.id,
+    amount: r.amount,
+    mode: r.mode,
+    reason: r.reason,
+    createdAt: r.createdAt,
+
+    order: r.order,
+
+    bill: r.bill
+      ? {
+          billId: r.bill.id,
+          billTotal: r.bill.total,
+          billStatus: r.bill.status,
+          billCreatedAt: r.bill.createdAt,
+        }
+      : null,
+  }));
+
+  res.json({
+    meta: {
+      year,
+      month,
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+    data,
+  });
+});
+
+///////////////////////////////////////////////////////////////
+
+app.listen(PORT, () => {
+  console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);
+});
+
+async function runJobsOnStartup() {
+  await runSyncOnce().catch(console.error);
+  await pollExternalOrders().catch(() => {});
+  await autoSwitchSession().catch(() => {});
+  await autoCancelStaleOrders().catch(() => {});
+  await autoCancelStaleKitchenTickets().catch(() => {});
+}
+
+runJobsOnStartup();
+
+setInterval(() => {
+  runSyncOnce().catch(console.error);
+}, 15000);
+
+setInterval(() => {
+  pollExternalOrders().catch(() => {});
+}, 15_000);
+
+setInterval(() => {
+  autoSwitchSession().catch(() => {});
+}, 15000);
+
+setInterval(() => {
+  autoCancelStaleOrders().catch(() => {});
+  autoCancelStaleKitchenTickets().catch(() => {});
+}, 30 * 60 * 1000);
+export const swaggerSpec = {
+  openapi: "3.0.0",
+  info: {
+    title: "POS Backend API",
+    version: "1.0.0",
+    description: "Local-first Restaurant POS Backend (V1.0)",
+  },
+  servers: [
+    {
+      url: "http://localhost:3000",
+    },
+  ],
+  paths: {
+    // ───── HEALTH & SYNC ─────
+    "/health": {
+      get: {
+        summary: "Health check",
+        responses: {
+          200: { description: "Server & DB healthy" },
+        },
+      },
+    },
+    "/sync/health": {
+      get: {
+        summary: "POS sync health",
+        responses: {
+          200: { description: "Sync status" },
+        },
+      },
+    },
+
+    // ───── ORDERS ─────
+    "/orders": {
+      post: {
+        summary: "Create order",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  orderType: { type: "string", example: "DINE_IN" },
+                  tableNo: { type: "string", example: "T1" },
+                },
+              },
+            },
+          },
+        },
+        responses: { 200: { description: "Order created" } },
+      },
+    },
+
+    "/orders/{orderId}/items": {
+      post: {
+        summary: "Add item to order",
+        parameters: [
+          { name: "orderId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  menuItemId: { type: "string" },
+                  qty: { type: "number" },
+                  price: { type: "number" },
+                },
+              },
+            },
+          },
+        },
+        responses: { 200: { description: "Item added" } },
+      },
+    },
+
+    "/orders/{orderId}/status": {
+      patch: {
+        summary: "Update order status",
+        parameters: [
+          { name: "orderId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  status: { type: "string", example: "READY" },
+                },
+              },
+            },
+          },
+        },
+        responses: { 200: { description: "Status updated" } },
+      },
+    },
+
+    "/orders/{orderId}/override-complete": {
+      post: {
+        summary: "POS override complete order",
+        parameters: [
+          { name: "orderId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  reason: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        responses: { 200: { description: "Order completed by override" } },
+      },
+    },
+
+    "/orders/{orderId}/cancel": {
+      post: {
+        summary: "Cancel order",
+        parameters: [
+          { name: "orderId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  reason: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        responses: { 200: { description: "Order cancelled" } },
+      },
+    },
+
+    // ───── BILLING ─────
+    "/orders/{orderId}/bill": {
+      post: {
+        summary: "Create bill from order",
+        parameters: [
+          { name: "orderId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: { 200: { description: "Bill created" } },
+      },
+    },
+
+    "/bills/{billId}/payments": {
+      post: {
+        summary: "Add payment",
+        parameters: [
+          { name: "billId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  amount: { type: "number" },
+                  mode: { type: "string", example: "CASH" },
+                },
+              },
+            },
+          },
+        },
+        responses: { 200: { description: "Payment added" } },
+      },
+    },
+
+    "/bills/{billId}/cancel": {
+      post: {
+        summary: "Cancel bill (refund)",
+        parameters: [
+          { name: "billId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  reason: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        responses: { 200: { description: "Bill cancelled" } },
+      },
+    },
+
+    "/bills/{billId}/print": {
+      post: {
+        summary: "Print bill (non-blocking)",
+        parameters: [
+          { name: "billId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: { 200: { description: "Print requested" } },
+      },
+    },
+
+    // ───── MENU ─────
+    "/menu/items": {
+      get: {
+        summary: "List menu items",
+        parameters: [
+          { name: "session", in: "query", schema: { type: "string" } },
+        ],
+        responses: { 200: { description: "Menu list" } },
+      },
+      post: {
+        summary: "Create menu item",
+        responses: { 200: { description: "Menu item created" } },
+      },
+    },
+
+    "/menu/items/{id}": {
+      patch: {
+        summary: "Edit menu item",
+        parameters: [
+          { name: "id", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: { 200: { description: "Menu item updated" } },
+      },
+    },
+
+    "/menu/items/{id}/enable": {
+      patch: {
+        summary: "Enable / Disable menu item (POS)",
+        parameters: [
+          { name: "id", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: { 200: { description: "Menu item toggled" } },
+      },
+    },
+
+    // ───── SESSIONS ─────
+    "/sessions/current": {
+      get: {
+        summary: "Get current session",
+        responses: { 200: { description: "Current session" } },
+      },
+    },
+
+    "/sessions/switch": {
+      post: {
+        summary: "Switch session",
+        responses: { 200: { description: "Session switched" } },
+      },
+    },
+
+    // ───── REPORTS ─────
+    "/reports/day-closes": {
+      get: {
+        summary: "List day closes",
+        responses: { 200: { description: "Day close list" } },
+      },
+    },
+
+    "/reports/sales": {
+      get: {
+        summary: "Sales summary",
+        parameters: [
+          { name: "from", in: "query", schema: { type: "string" } },
+          { name: "to", in: "query", schema: { type: "string" } },
+        ],
+        responses: { 200: { description: "Sales summary" } },
+      },
+    },
+
+    "/reports/audit": {
+      get: {
+        summary: "Audit logs",
+        responses: { 200: { description: "Audit list" } },
+      },
+    },
+
+    // ───── KDS ─────
+    "/kds/items/{menuItemId}": {
+      patch: {
+        summary: "KDS enable / disable item",
+        parameters: [
+          { name: "menuItemId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: { 200: { description: "Item availability changed" } },
+      },
+    },
+  },
+};
