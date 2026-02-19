@@ -148,3 +148,45 @@ export async function cancelBill(billId: string, reason: string) {
 
   return cancelled;
 }
+
+export async function cancelBillForMerge(tx: any, billId: string) {
+  const bill = await tx.bill.findUnique({
+    where: { id: billId },
+    include: { payments: true },
+  });
+
+  if (!bill) return;
+
+  const refundedAmount = bill.payments.reduce((s: number, p: any) => s + p.amount, 0);
+
+  if (refundedAmount > 0) {
+    await tx.payment.create({
+      data: {
+        billId,
+        amount: -refundedAmount,
+        mode: "REFUND",
+      },
+    });
+  }
+
+  await tx.bill.update({
+    where: { id: billId },
+    data: { status: "CANCELLED" },
+  });
+
+  await tx.auditLog.create({
+    data: {
+      action: "CANCEL_BILL_FOR_MERGE",
+      entityId: billId,
+      reason: "Bill cancelled due to order merge",
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  await pushOutbox({
+    entityType: "BILL",
+    entityId: billId,
+    action: "CANCEL",
+    payload: { id: billId, merge: true },
+  });
+}

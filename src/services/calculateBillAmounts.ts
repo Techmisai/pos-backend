@@ -2,10 +2,9 @@ import { prisma } from "../db/prisma";
 import { applyGst } from "../utils/gstCalculate";
 import { getSetting, GstSetting } from "./settings.service";
 
-
 type CalcInput = {
   order: any;
-  items: { qty: number; price: number }[];
+  items: { qty: number; price: number; isParcelOrigin?: boolean }[];
   addonTotal?: number;
 };
 
@@ -14,7 +13,16 @@ export async function calculateBillAmounts({
   items,
   addonTotal = 0,
 }: CalcInput) {
-  const itemsSubtotal = items.reduce((sum, i) => sum + i.qty * i.price, 0);
+
+  let itemsSubtotal = 0;
+  let parcelSubtotal = 0;
+
+  for (const i of items as any[]) {
+    const line = i.qty * i.price;
+    itemsSubtotal += line;
+    if (i.isParcelOrigin) parcelSubtotal += line;
+  }
+
   const subtotal = itemsSubtotal + addonTotal;
 
   const standardParcel = await getSetting<{
@@ -25,12 +33,8 @@ export async function calculateBillAmounts({
 
   let parcelCharge = 0;
 
-  if (
-    order.orderType === "QO" &&
-    order.qoType === "PARCEL" &&
-    standardParcel.enabled
-  ) {
-    const percentAmount = (subtotal * standardParcel.percent) / 100;
+  if ((standardParcel.enabled && items.some(i => i.isParcelOrigin)) && parcelSubtotal > 0) {
+    const percentAmount = (parcelSubtotal * standardParcel.percent) / 100;
 
     parcelCharge =
       standardParcel.minimum === 0
@@ -73,7 +77,6 @@ export async function calculateBillAmounts({
   });
 
   const gstBase = subtotal + parcelCharge;
-
   const payableBase = gstBase + serviceCharge;
 
   let gstRate = 0;

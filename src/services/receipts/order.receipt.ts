@@ -13,8 +13,6 @@ import {
 } from "../settings.service";
 import { SETTINGS_DEFAULTS } from "../settings.default";
 
-/* ───────── CONTROLLER ───────── */
-
 export async function generateOrderReceipt(
   orderId: string,
   res: Response
@@ -63,8 +61,6 @@ export async function generateOrderReceipt(
   res.send(text);
 }
 
-/* ───────── HELPERS ───────── */
-
 function center(text: string, width = 32): string {
   const padding = Math.max(
     0,
@@ -73,7 +69,28 @@ function center(text: string, width = 32): string {
   return " ".repeat(padding) + text;
 }
 
-/* ───────── BUILDER ───────── */
+function groupItems(items: (OrderItem & { menuItem: MenuItem })[]) {
+  const map = new Map<string, (OrderItem & { menuItem: MenuItem })[]>();
+
+  for (const i of items) {
+    const key = [
+      i.menuItemId,
+      i.price,
+      i.isParcelOrigin ? 1 : 0
+    ].join("|");
+
+    if (!map.has(key)) map.set(key, []);
+    map.get(key)!.push(i);
+  }
+
+  return Array.from(map.values()).map(rows => {
+    const qty = rows.reduce((s, r) => s + r.qty, 0);
+    return {
+      item: rows[0],
+      qty
+    };
+  });
+}
 
 export function buildOrderInvoiceText(
   order: Order & {
@@ -89,16 +106,13 @@ export function buildOrderInvoiceText(
   },
   receipt: ReceiptSetting
 ) {
-  const money = (v: number) => `₹${v.toFixed(2)}`;
+  const money = (v: number) => `₹${v}`;
   const bill = order.bills[0] ?? null;
 
   const lines: string[] = [];
 
-  /* ───── HEADER ───── */
   if (receipt.header) {
-    lines.push(
-      center(`${receipt.header} ${receipt.restaurantName}`)
-    );
+    lines.push(center(`${receipt.header} ${receipt.restaurantName}`));
   }
 
   if (receipt.gstin) {
@@ -109,7 +123,6 @@ export function buildOrderInvoiceText(
   lines.push(center("ORDER INVOICE"));
   lines.push("--------------------------------");
 
-  /* ───── ORDER META ───── */
   lines.push(`Order: ${order.id.slice(-6)}`);
 
   if (order.orderType === "QO" && order.qoType) {
@@ -120,43 +133,50 @@ export function buildOrderInvoiceText(
 
   if (order.tableNo) lines.push(`Table: ${order.tableNo}`);
   lines.push(`Status: ${order.status}`);
-  lines.push(
-    `Date: ${order.createdAt.toLocaleString()}`
-  );
+  lines.push(`Date: ${order.createdAt.toLocaleString()}`);
 
   lines.push("--------------------------------");
 
-  /* ───── ITEMS ───── */
-  let subtotal = 0;
+  const dineItems = order.items.filter(i => !i.isParcelOrigin);
+  const parcelItems = order.items.filter(i => i.isParcelOrigin);
 
-  order.items.forEach((i) => {
-    const total = i.qty * i.price;
-    subtotal += total;
+  let foodTotal = 0;
 
-    lines.push(i.menuItem.name);
-    lines.push(
-      `  ${i.qty} x ${money(i.price)} = ${money(total)}`
-    );
-  });
+  if (dineItems.length) {
+    lines.push("DINE IN");
+    lines.push("--------------------------------");
 
-  lines.push("--------------------------------");
-  lines.push(`Subtotal: ${money(subtotal)}`);
+    for (const g of groupItems(dineItems)) {
+      const total = g.qty * g.item.price;
+      foodTotal += total;
+      lines.push(g.item.menuItem.name);
+      lines.push(`  ${g.qty} x ${money(g.item.price)} = ${money(total)}`);
+    }
 
-  if (bill && bill.parcelCharge > 0) {
-    lines.push(`Parcel: ${money(bill.parcelCharge)}`);
+    lines.push("--------------------------------");
   }
 
-  if (bill && bill.serviceCharge > 0) {
-    lines.push(`Service Charge: ${money(bill.serviceCharge)}`);
+  if (parcelItems.length) {
+    lines.push("PARCEL");
+    lines.push("--------------------------------");
+
+    for (const g of groupItems(parcelItems)) {
+      const total = g.qty * g.item.price;
+      foodTotal += total;
+      lines.push(g.item.menuItem.name);
+      lines.push(`  ${g.qty} x ${money(g.item.price)} = ${money(total)}`);
+    }
+
+    lines.push("--------------------------------");
   }
 
-  /* ───── ADDONS ───── */
+  lines.push(`Food Total: ${money(foodTotal)}`);
 
   let addonTotal = 0;
 
   if (bill && bill.addons?.length) {
     lines.push("--------------------------------");
-    lines.push("Addons:");
+    lines.push("Addons");
 
     for (const a of bill.addons) {
       const total = a.quantity * a.amount;
@@ -165,33 +185,35 @@ export function buildOrderInvoiceText(
     }
   }
 
-  const parcel = bill?.parcelCharge ?? 0;
-  const service = bill?.serviceCharge ?? 0;
+  if (addonTotal > 0) {
+    lines.push("--------------------------------");
+    lines.push(`Addons Total: ${money(addonTotal)}`);
+  }
 
-  const taxable = subtotal + parcel + service + addonTotal;
+  if (bill && bill.parcelCharge > 0) {
+    lines.push(`Parcel Charge: ${money(bill.parcelCharge)}`);
+  }
+
+  if (bill && bill.serviceCharge > 0) {
+    lines.push(`Service Charge: ${money(bill.serviceCharge)}`);
+  }
 
   if (bill && receipt.showGstBreakup && bill.gstRate > 0) {
+    const taxable = bill.subtotal + bill.parcelCharge;
     lines.push("--------------------------------");
-    lines.push(`Taxable Amount: ${money(taxable)}`);
+    lines.push(`Taxable: ${money(taxable)}`);
 
-    const half = bill.gstAmount / 2;
+    const cgst = Math.floor(bill.gstAmount / 2);
+    const sgst = bill.gstAmount - cgst;
 
-    lines.push(`CGST (${bill.gstRate / 2}%): ${money(half)}`);
-    lines.push(`SGST (${bill.gstRate / 2}%): ${money(half)}`);
+    lines.push(`CGST (${bill.gstRate / 2}%): ${money(cgst)}`);
+    lines.push(`SGST (${bill.gstRate / 2}%): ${money(sgst)}`);
   }
 
   if (bill) {
     lines.push("--------------------------------");
     lines.push(`TOTAL: ${money(bill.total)}`);
   }
-
-  /* ───── PAYMENTS ───── */
-  // if (bill?.payments.length) {
-  //   lines.push("--------------------------------");
-  //   bill.payments.forEach((p) => {
-  //     lines.push(`${p.mode}: ${money(p.amount)}`);
-  //   });
-  // }
 
   lines.push("--------------------------------");
 

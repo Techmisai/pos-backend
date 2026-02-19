@@ -21,6 +21,7 @@ export const ORDER_STATUS = {
   BILLING: "BILLING",
   COMPLETED: "COMPLETED",
   CANCELLED: "CANCELLED",
+  MERGED: "MERGED",
 } as const;
 
 export const SESSIONS = {

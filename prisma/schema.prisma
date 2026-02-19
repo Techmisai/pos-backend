@@ -65,7 +65,7 @@ model Order {
   id        String   @id @default(uuid())
   orderType String // DINE_IN / QO / DELIVERY
   qoType    String?
-  status    String // CREATED / PREPARING / READY / COMPLETED / CANCELLED
+  status    String // CREATED / PREPARING / READY / COMPLETED / CANCELLED / MERGED
   tableNo   String? // optional
   session   String   @default("UNKNOWN")
   createdAt DateTime @default(now())
@@ -79,6 +79,9 @@ model Order {
   refunds        Refund[]
   kitchenTickets KitchenTicket[]
 
+  mergedInto   OrderMerge[] @relation("MergeSource")
+  mergedFrom   OrderMerge[] @relation("MergeTarget")
+
   @@unique([source, externalOrderId])
 }
 
@@ -88,19 +91,27 @@ enum OrderSource {
   ZOMATO
 }
 
+enum PriceSource {
+  NORMAL
+  PARCEL
+  PREMIUM
+}
+
 model OrderItem {
   id         String @id @default(uuid())
   orderId    String
   menuItemId String
   qty        Int
   price      Int
+  isParcelOrigin Boolean @default(false)
+  priceSource    PriceSource @default(NORMAL)
 
   order    Order    @relation(fields: [orderId], references: [id])
   menuItem MenuItem @relation(fields: [menuItemId], references: [id])
 
   kitchenItems KitchenItem[]
 
-  @@unique([orderId, menuItemId])
+  @@index([orderId])
 }
 
 model Bill {
@@ -207,7 +218,7 @@ model KitchenTicket {
   id            String   @id @default(uuid())
   orderId       String
   seq           Int
-  status        String // OPEN | IN_PROGRESS | COMPLETED
+  status        String // OPEN | IN_PROGRESS | COMPLETED | CANCELLED
   isCapNotified Boolean  @default(false)
   createdAt     DateTime @default(now())
 
@@ -257,6 +268,20 @@ model BillAddon {
 
   bill Bill @relation(fields: [billId], references: [id], onDelete: Cascade)
   type AddonType @relation(fields: [typeId], references: [id])
+}
+
+model OrderMerge {
+  id            String   @id @default(uuid())
+  sourceOrderId String
+  targetOrderId String
+
+  sourceOrder Order @relation("MergeSource", fields: [sourceOrderId], references: [id])
+  targetOrder Order @relation("MergeTarget", fields: [targetOrderId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([sourceOrderId])
+  @@index([targetOrderId])
 }
 
 model ExternalMenuMap {

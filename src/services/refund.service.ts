@@ -9,7 +9,7 @@ export async function refundOrder(input: {
   mode: string;
   reason: string;
 }) {
-  const { orderId, billId, amount, mode, reason } = input;
+  let { orderId, billId, amount, mode, reason } = input;
 
   if (!orderId) {
     throw new Error("Order ID is required");
@@ -23,49 +23,48 @@ export async function refundOrder(input: {
     throw new Error("Refund reason required");
   }
 
-  const order = await prisma.order.findUnique({
-    where: { id: orderId },
-    include: {
-      bills: {
-        include: { payments: true },
+  return await prisma.$transaction(async tx => {
+
+    orderId = await resolveFinalOrder(tx, orderId);
+
+    const order = await tx.order.findUnique({
+      where: { id: orderId },
+      include: {
+        bills: {
+          include: { payments: true },
+        },
       },
-    },
-  });
-
-  if (!order) {
-    throw new Error("Order not found");
-  }
-
-  if (billId) {
-    const bill = order.bills.find(b => b.id === billId);
-
-    if (!bill) {
-      throw new Error("Bill not found for this order");
-    }
-
-    // ✅ Count ONLY positive payments
-    const totalPaid = bill.payments
-      .filter(p => p.amount > 0)
-      .reduce((sum, p) => sum + p.amount, 0);
-
-    const refundedAgg = await prisma.refund.aggregate({
-      where: { billId },
-      _sum: { amount: true },
     });
 
-    const alreadyRefunded =
-      refundedAgg._sum.amount ?? 0;
-
-    const refundable = totalPaid - alreadyRefunded;
-
-    if (amount > refundable) {
-      throw new Error(
-        `Refund exceeds refundable amount (₹${refundable})`
-      );
+    if (!order) {
+      throw new Error("Order not found");
     }
-  }
 
-  return await prisma.$transaction(async tx => {
+    if (billId) {
+      const valid = order.bills.some(b => b.id === billId);
+      if (!valid) {
+        throw new Error("Bill does not belong to final merged order");
+      }
+
+      const bill = order.bills.find(b => b.id === billId)!;
+
+      const totalPaid = bill.payments
+        .filter(p => p.amount > 0)
+        .reduce((sum, p) => sum + p.amount, 0);
+
+      const refundedAgg = await tx.refund.aggregate({
+        where: { billId },
+        _sum: { amount: true },
+      });
+
+      const alreadyRefunded = refundedAgg._sum.amount ?? 0;
+      const refundable = totalPaid - alreadyRefunded;
+
+      if (amount > refundable) {
+        throw new Error(`Refund exceeds refundable amount (₹${refundable})`);
+      }
+    }
+
     const refund = await tx.refund.create({
       data: {
         orderId,
@@ -75,7 +74,7 @@ export async function refundOrder(input: {
         reason,
       },
     });
-    
+
     await tx.auditLog.create({
       data: {
         action: "REFUND_ORDER",
@@ -159,4 +158,18 @@ export async function getOrderHistoryForRefunds({
       totalPages: Math.ceil(total / limit),
     },
   };
+}
+
+async function resolveFinalOrder(tx: any, orderId: string): Promise<string> {
+  let current = orderId;
+
+  while (true) {
+    const merged = await tx.orderMerge.findFirst({
+      where: { sourceOrderId: current },
+      select: { targetOrderId: true },
+    });
+
+    if (!merged) return current;
+    current = merged.targetOrderId;
+  }
 }

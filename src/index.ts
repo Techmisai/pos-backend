@@ -41,6 +41,7 @@ import { normalizeSetting } from "./utils/normalizeSetting";
 import { addAddonToBill, removeAddonFromBill, setAddonQuantity } from "./services/billAddon.service";
 import { createAddonType, deleteAddonType, getAddonTypes, getAllAddonTypes, reorderAddonTypes, updateAddonType } from "./services/addonType.service";
 import { recalculateBill } from "./services/recalculateBill.service";
+import { mergeOrders } from "./services/orderMerge.service";
 
 const app = express();
 const PORT = 3000;
@@ -311,6 +312,7 @@ app.post("/orders/:orderId/items", async (req, res) => {
   }
 
   let finalPrice = menuItem.price;
+  let priceSource: "NORMAL" | "PARCEL" | "PREMIUM" = "NORMAL";
 
   if (
     order.orderType === "QO" &&
@@ -318,8 +320,8 @@ app.post("/orders/:orderId/items", async (req, res) => {
     parcelPriceInclusive
   ) {
     finalPrice = menuItem.parcelPrice ?? menuItem.price;
-  }
-
+    priceSource = "PARCEL";
+  } 
   else if (
     order.orderType === "DINE_IN" &&
     order.tableNo &&
@@ -331,14 +333,20 @@ app.post("/orders/:orderId/items", async (req, res) => {
 
     if (table?.isPremium) {
       finalPrice = menuItem.premiumPrice ?? menuItem.price;
+      priceSource = "PREMIUM";
     }
   }
+
+  const isParcelOrigin =
+    order.orderType === "QO" && order.qoType === "PARCEL";
 
   const item = await addItemToOrder({
     orderId,
     menuItemId,
     qty,
     price: finalPrice,
+    isParcelOrigin,
+    priceSource,
   });
 
   res.json(item);
@@ -458,6 +466,28 @@ app.get("/orders/by-table/:tableNo", async (req, res) => {
   res.json(order ?? null);
 });
 
+// app.get("/orders/:orderId/bill", async (req, res) => {
+//   const { orderId } = req.params;
+
+//   try {
+//     const bill = await prisma.bill.findFirst({
+//       where: {
+//         orderId,
+//         status: { not: "CANCELLED" },
+//       },
+//       orderBy: { createdAt: "desc" },
+//     });
+
+//     if (!bill) return res.json(null);
+
+//     const recalculated = await recalculateBill(bill.id);
+
+//     res.json(recalculated);
+//   } catch (e: any) {
+//     res.status(400).json({ error: e.message });
+//   }
+// });
+
 app.get("/orders/:orderId/bill", async (req, res) => {
   const { orderId } = req.params;
 
@@ -468,13 +498,13 @@ app.get("/orders/:orderId/bill", async (req, res) => {
         status: { not: "CANCELLED" },
       },
       orderBy: { createdAt: "desc" },
+      include: {
+        addons: { include: { type: true } },
+        payments: true,
+      },
     });
 
-    if (!bill) return res.json(null);
-
-    const recalculated = await recalculateBill(bill.id);
-
-    res.json(recalculated);
+    res.json(bill ?? null);
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
@@ -523,7 +553,7 @@ app.get("/orders/today", async (_req, res) => {
     .filter(
       o =>
         !isToday(o.createdAt) &&
-        !["COMPLETED", "CANCELLED"].includes(o.status)
+        !["COMPLETED", "CANCELLED", "MERGED"].includes(o.status)
     )
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 
@@ -566,6 +596,29 @@ app.get("/orders/today", async (_req, res) => {
   */
 
   res.json(sorted);
+});
+
+app.post("/orders/merge", async (req, res) => {
+  const { sourceOrderId, targetOrderId } = req.body;
+
+  if (!sourceOrderId || !targetOrderId) {
+    return res.status(400).json({
+      error: "sourceOrderId and targetOrderId required",
+    });
+  }
+
+  const source = await prisma.order.findUnique({ where: { id: sourceOrderId } });
+
+  if (source?.status === "MERGED") {
+    return res.status(400).json({ error: "Order already merged" });
+  }
+
+  try {
+    const result = await mergeOrders(sourceOrderId, targetOrderId);
+    res.json(result);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 // ───── BILL MANAGEMENT ─────
@@ -1943,7 +1996,7 @@ app.get("/kitchen/orders", async (_req, res) => {
       status: "OPEN",
       order: {
         status: {
-          notIn: ["CANCELLED", "COMPLETED"],
+          notIn: ["CANCELLED", "COMPLETED", "MERGED"],
         },
       },
     },
@@ -2286,7 +2339,7 @@ app.post("/kitchen/ticket/:ticketId/cancel", async (req, res) => {
     const openTickets = await tx.kitchenTicket.count({
       where: {
         orderId: ticket.orderId,
-        status: { notIn: ["COMPLETED", "CANCELLED"] },
+        status: { notIn: ["COMPLETED", "CANCELLED", "MERGED"] },
       },
     });
 

@@ -24,6 +24,13 @@ export async function getOrderWithBill(orderId: string) {
           payments: true,
         },
       },
+      mergedInto: {
+        include: {
+          targetOrder: true,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+      },
     },
   });
 
@@ -31,8 +38,16 @@ export async function getOrderWithBill(orderId: string) {
     throw new Error("Order not found");
   }
 
+  const mergedIntoId =
+    order.mergedInto.length > 0
+      ? order.mergedInto[0].targetOrderId
+      : null;
+
   return {
-    order,
+    order: {
+      ...order,
+      mergedInto: mergedIntoId,
+    },
     items: order.items,
     bill: order.bills[0] ?? null,
   };

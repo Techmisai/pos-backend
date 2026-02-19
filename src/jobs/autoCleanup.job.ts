@@ -24,7 +24,7 @@ export async function autoCancelStaleOrders() {
   const orders = await prisma.order.findMany({
     where: {
       createdAt: { lt: cutoff },
-      status: { notIn: ["COMPLETED", "CANCELLED"] },
+      status: { notIn: ["COMPLETED", "CANCELLED", "MERGED"] },
     },
     select: { id: true },
   });

@@ -14,7 +14,7 @@ export async function assertPosEditableOrder(orderId: string) {
     throw new Error("External orders cannot be modified from POS");
   }
 
-  if (["COMPLETED", "CANCELLED"].includes(order.status)) {
+  if (["COMPLETED", "CANCELLED", "MERGED"].includes(order.status)) {
     throw new Error("Order already closed");
   }
 }

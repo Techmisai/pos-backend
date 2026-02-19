@@ -7,11 +7,8 @@ type AddItemInput = {
   menuItemId: string;
   qty: number;
   price: number;
-};
-
-type UpdateItemQtyInput = {
-  orderItemId: string;
-  delta: number;
+  isParcelOrigin?: boolean;
+  priceSource?: "NORMAL" | "PARCEL" | "PREMIUM";
 };
 
 export async function addItemToOrder(input: AddItemInput) {
@@ -25,58 +22,47 @@ export async function addItemToOrder(input: AddItemInput) {
 
   if (
     order.status === ORDER_STATUS.COMPLETED ||
-    order.status === ORDER_STATUS.CANCELLED
+    order.status === ORDER_STATUS.CANCELLED ||
+    order.status === ORDER_STATUS.MERGED
   ) {
     throw new Error("Cannot add items to completed/cancelled order");
   }
 
-  const existing = await prisma.orderItem.findFirst({
-    where: {
+  if (input.qty <= 0) {
+    throw new Error("Invalid quantity");
+  }
+
+  if (input.price < 0) {
+    throw new Error("Invalid price");
+  }
+
+  const item = await prisma.orderItem.create({
+    data: {
       orderId: input.orderId,
       menuItemId: input.menuItemId,
+      qty: input.qty,
+      price: input.price,
+      isParcelOrigin: Boolean(input.isParcelOrigin),
+      priceSource: input.priceSource ?? "NORMAL",
     },
   });
 
-  let item;
-
-  if (existing) {
-    item = await prisma.orderItem.update({
-      where: { id: existing.id },
-      data: {
-        qty: existing.qty + input.qty,
-      },
-    });
-
-    await prisma.auditLog.create({
-      data: {
-        action: "UPDATE_ORDER_ITEM_QTY",
-        entityId: item.id,
-        reason: `Order item quantity increased | orderId=${order.id} | menuItemId=${input.menuItemId} | +${input.qty}`,
-        performedByUserId: getCurrentUserId(),
-      },
-    });
-  } else {
-    item = await prisma.orderItem.create({
-      data: {
-        orderId: input.orderId,
-        menuItemId: input.menuItemId,
-        qty: input.qty,
-        price: input.price,
-      },
-    });
-
-    await prisma.auditLog.create({
-      data: {
-        action: "CREATE_ORDER_ITEM",
-        entityId: item.id,
-        reason: `Order item added | orderId=${order.id} | menuItemId=${input.menuItemId} | qty=${input.qty}`,
-        performedByUserId: getCurrentUserId(),
-      },
-    });
-  }
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_ORDER_ITEM",
+      entityId: item.id,
+      reason: `Order item added | orderId=${order.id} | menuItemId=${input.menuItemId} | qty=${input.qty} | price=${input.price} | parcel=${Boolean(input.isParcelOrigin)} | source=${input.priceSource ?? "NORMAL"}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
 
   return item;
 }
+
+type UpdateItemQtyInput = {
+  orderItemId: string;
+  delta: number;
+};
 
 export async function updateOrderItemQty(input: UpdateItemQtyInput) {
   const item = await prisma.orderItem.findUnique({
@@ -88,7 +74,8 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
 
   if (
     item.order.status === ORDER_STATUS.COMPLETED ||
-    item.order.status === ORDER_STATUS.CANCELLED
+    item.order.status === ORDER_STATUS.CANCELLED ||
+    item.order.status === ORDER_STATUS.MERGED
   ) {
     throw new Error("Cannot modify completed/cancelled order");
   }
