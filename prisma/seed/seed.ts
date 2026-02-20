@@ -7,9 +7,9 @@ import { seedAddons } from "./addons";
 
 export async function runAllSeeds() {
   await seedUsers();
-  // await seedSettings();
-  // await seedTables();
-  // await seedSessions();
-  // await seedMenuItems();
-  // await seedAddons();
+  await seedSettings();
+  await seedTables();
+  await seedSessions();
+  await seedMenuItems();
+  await seedAddons();
 }

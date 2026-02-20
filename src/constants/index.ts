@@ -24,6 +24,9 @@ export const ORDER_STATUS = {
   MERGED: "MERGED",
 } as const;
 
+export type OrderStatus =
+  typeof ORDER_STATUS[keyof typeof ORDER_STATUS];
+  
 export const SESSIONS = {
   BREAKFAST: "BREAKFAST",
   LUNCH: "LUNCH",

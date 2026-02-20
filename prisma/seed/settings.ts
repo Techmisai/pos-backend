@@ -15,7 +15,7 @@ export async function seedSettings() {
       key: "system",
       value: {
         kitchenEnabled: true,
-        syncEnabled: true,
+        syncEnabled: false,
         posLocked: false,
         lockReason: null,
       },
@@ -45,7 +45,7 @@ export async function seedSettings() {
     {
       key: "sync",
       value: {
-        enabled: true,
+        enabled: false,
       },
     },
     {

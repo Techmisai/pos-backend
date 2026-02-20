@@ -1,11 +1,11 @@
 import { prisma } from "../db/prisma";
-import { ORDER_STATUS } from "../constants";
+import { ORDER_STATUS, OrderStatus } from "../constants";
 import { pushOutbox } from "../sync/outbox";
 import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 
 export async function updateOrderStatus(
   orderId: string,
-  nextStatus: string
+  nextStatus: OrderStatus
 ) {
   const order = await prisma.order.findUnique({
     where: { id: orderId },
@@ -15,23 +15,46 @@ export async function updateOrderStatus(
     throw new Error("Order not found");
   }
 
+  const currentStatus = order.status as OrderStatus;
+
   const isExternalDeliveryFastComplete =
     order.orderType === "DELIVERY" &&
     order.externalOrderId !== null &&
-    order.status === ORDER_STATUS.CREATED &&
+    currentStatus === ORDER_STATUS.CREATED &&
     nextStatus === ORDER_STATUS.COMPLETED;
 
-  const validFlow: Record<string, string[]> = {
+  const activeBill = await prisma.bill.findFirst({
+    where: {
+      orderId,
+      status: { in: ["UNPAID", "PAID"] },
+    },
+    select: { id: true },
+  });
+
+  if (activeBill) {
+    if (
+      currentStatus === ORDER_STATUS.READY &&
+      nextStatus !== ORDER_STATUS.COMPLETED
+    ) {
+      throw new Error("Order locked because billing is active");
+    }
+  }
+
+  const validFlow: Record<OrderStatus, OrderStatus[]> = {
     [ORDER_STATUS.CREATED]: [ORDER_STATUS.PREPARING],
     [ORDER_STATUS.PREPARING]: [ORDER_STATUS.READY],
     [ORDER_STATUS.READY]: [ORDER_STATUS.COMPLETED],
+    [ORDER_STATUS.BILLING]: [],
+    [ORDER_STATUS.COMPLETED]: [],
+    [ORDER_STATUS.CANCELLED]: [],
+    [ORDER_STATUS.MERGED]: [],
   };
 
-  const allowedNext = validFlow[order.status] || [];
+  const allowedNext = validFlow[currentStatus];
 
   if (!isExternalDeliveryFastComplete && !allowedNext.includes(nextStatus)) {
     throw new Error(
-      `Invalid status transition from ${order.status} to ${nextStatus}`
+      `Invalid status transition from ${currentStatus} to ${nextStatus}`
     );
   }
 

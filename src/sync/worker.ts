@@ -1,6 +1,7 @@
 import { prisma } from "../db/prisma";
 import axios from "axios";
 import { getSetting } from "../services/settings.service";
+import { SETTINGS_DEFAULTS } from "../services/settings.default";
 
 const SERVER_URL = process.env.SYNC_SERVER_URL!;
 const url = `${SERVER_URL}/sync/events`;
@@ -8,9 +9,9 @@ const POS_ID = process.env.POS_ID!;
 const BATCH_SIZE = 50;
 
 export async function runSyncOnce() {
-  const sync = await getSetting("sync", { enabled: true });
+  const system = await getSetting("system", SETTINGS_DEFAULTS.system);
 
-  if (!sync.enabled) {
+  if (!system.syncEnabled) {
     return;
   }
 

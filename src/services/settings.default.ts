@@ -8,7 +8,7 @@ export const SETTINGS_DEFAULTS = {
 
   system: {
     kitchenEnabled: true,
-    syncEnabled: true,
+    syncEnabled: false,
     posLocked: false,
     lockReason: null as string | null,
   },
@@ -30,7 +30,7 @@ export const SETTINGS_DEFAULTS = {
   },
 
   sync: {
-    enabled: true,
+    enabled: false,
   },
 
   standardParcel: {

@@ -42,6 +42,9 @@ import { addAddonToBill, removeAddonFromBill, setAddonQuantity } from "./service
 import { createAddonType, deleteAddonType, getAddonTypes, getAllAddonTypes, reorderAddonTypes, updateAddonType } from "./services/addonType.service";
 import { recalculateBill } from "./services/recalculateBill.service";
 import { mergeOrders } from "./services/orderMerge.service";
+import { hasActiveBill } from "./guards/activeBillCheck";
+import { getDeviceConfig, updateDeviceConfig } from "./config/deviceConfig";
+import { requireRegisteredPOS } from "./guards/posRegistration.guard";
 
 const app = express();
 const PORT = 3000;
@@ -52,10 +55,11 @@ app.use(express.json());
 app.use("/swagger", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 async function bootstrap() {
-  if (
-    process.env.NODE_ENV === "development"
-  ) {
+  const config = getDeviceConfig();
+
+  if (!config.isSeeded) {
     await runAllSeeds();
+    updateDeviceConfig({ isSeeded: true });
   }
 }
 
@@ -69,6 +73,8 @@ app.get("/health", async (_req, res) => {
     res.status(500).json({ status: "ERROR", db: "NOT_CONNECTED" });
   }
 });
+
+app.use(requireRegisteredPOS);
 
 app.get("/sync/health", async (_req, res) => {
   const pending = await prisma.syncOutbox.count({
@@ -2160,12 +2166,14 @@ app.post("/kitchen/ticket/:ticketId/complete", async (req, res) => {
     },
   });
 
-  await prisma.order.update({
-    where: { id: ticket.orderId },
-    data: {
-      status: openTickets === 0 ? "READY" : "CREATED",
-    },
-  });
+  if (!(await hasActiveBill(prisma, ticket.orderId))) {
+    await prisma.order.update({
+      where: { id: ticket.orderId },
+      data: {
+        status: openTickets === 0 ? "READY" : "CREATED",
+      },
+    });
+  }
 
   res.json({
     ticketId: ticket.id,
@@ -2984,9 +2992,14 @@ app.get("/reports/refunds", async (req, res) => {
 
 ///////////////////////////////////////////////////////////////
 
-app.listen(PORT, () => {
+app.listen(PORT, "0.0.0.0", () => {
   console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);
 });
+
+// app.listen(PORT, () => {
+//   console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);
+// });
+
 
 async function runJobsOnStartup() {
   await runSyncOnce().catch(console.error);

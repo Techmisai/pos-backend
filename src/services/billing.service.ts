@@ -1,4 +1,5 @@
 import { prisma } from "../db/prisma";
+import { hasActiveBill } from "../guards/activeBillCheck";
 import { getCurrentUserId } from "../middlewares/requestContext.middleware";
 import { pushOutbox } from "../sync/outbox";
 import { calculateBillAmounts } from "./calculateBillAmounts";
@@ -125,10 +126,12 @@ export async function cancelBill(billId: string, reason: string) {
     where: { id: bill.orderId },
   });
 
-  await prisma.order.update({
-    where: { id: bill.orderId },
-    data: { status: "CREATED" },
-  });
+  if (!(await hasActiveBill(prisma, bill.orderId))) {
+    await prisma.order.update({
+      where: { id: bill.orderId },
+      data: { status: "CREATED" },
+    });
+  }
 
   if (order?.orderType === "DINE_IN" && order.tableNo) {
     await prisma.table.updateMany({
