@@ -24,4 +24,6 @@ COPY --from=builder /app/package*.json ./
 ENV NODE_ENV=production
 
 EXPOSE 4000
-CMD ["node", "dist/src/index.js"]
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN chmod +x /app/docker-entrypoint.sh
+CMD ["/app/docker-entrypoint.sh"]
