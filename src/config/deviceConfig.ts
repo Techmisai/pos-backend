@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import os from "os";
 
 export type DeviceConfig = {
   posId: string;
@@ -7,10 +8,19 @@ export type DeviceConfig = {
   isBackupDone: boolean;
 };
 
-const dockerPath = "/config/pos-config.json";
-const windowsPath = "C:\\ProgramData\\POS\\pos-config.json";
+function resolveConfigPath() {
+  if (process.env.POS_DATA_DIR) {
+    return path.join(process.env.POS_DATA_DIR, "pos-config.json");
+  }
 
-const CONFIG_PATH = fs.existsSync(dockerPath) ? dockerPath : windowsPath;
+  if (process.platform === "win32") {
+    return "C:\\ProgramData\\POS\\pos-config.json";
+  }
+
+  return path.join(os.homedir(), ".pos", "pos-config.json");
+}
+
+const CONFIG_PATH = resolveConfigPath();
 
 function ensureFolder() {
   const dir = path.dirname(CONFIG_PATH);
@@ -19,8 +29,7 @@ function ensureFolder() {
 
   try {
     fs.mkdirSync(dir, { recursive: true });
-  }
-  catch {
+  } catch {
     console.error("\n========== POS SETUP REQUIRED ==========");
     console.error("Cannot create folder:", dir);
     console.error("Run application once as Administrator");
@@ -33,8 +42,7 @@ function ensureFolder() {
 function writeConfig(config: DeviceConfig) {
   try {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
-  }
-  catch {
+  } catch {
     console.error("\n========== POS PERMISSION ERROR ==========");
     console.error("Cannot write:", CONFIG_PATH);
     console.error("Give write permission to POS folder");
