@@ -29,8 +29,8 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
     ];
 
     if (
-      closed.includes(source.status as typeof closed[number]) ||
-      closed.includes(target.status as typeof closed[number])
+      closed.includes(source.status as any) ||
+      closed.includes(target.status as any)
     ) {
       throw new Error("Cannot merge closed orders");
     }
@@ -47,23 +47,16 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
       throw new Error("Delivery orders cannot be merged");
     }
 
-    const paidBill = await tx.bill.findFirst({
-      where: { orderId: source.id, status: "PAID" },
-    });
-
-    if (paidBill) {
-      throw new Error("Cannot merge paid order");
-    }
-
-    const existingPayment = await tx.payment.findFirst({
+    const paymentExists = await tx.payment.findFirst({
       where: {
         bill: {
-          orderId: source.id,
+          orderId: { in: [source.id, target.id] },
         },
       },
+      select: { id: true },
     });
 
-    if (existingPayment) {
+    if (paymentExists) {
       throw new Error("Cannot merge order with existing payments");
     }
 
@@ -79,24 +72,28 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
       return [
         i.menuItemId,
         i.price,
-        i.isParcelOrigin ? 1 : 0
+        i.isParcelOrigin ? 1 : 0,
       ].join("|");
     }
 
-    const targetMap = new Map<string, typeof targetItems[number]>();
-    targetItems.forEach(i => targetMap.set(itemKey(i), i));
+    const targetMap = new Map<string, any>();
+    targetItems.forEach((i) => targetMap.set(itemKey(i), i));
 
     const sameContext =
       source.orderType === target.orderType &&
       source.tableNo === target.tableNo;
 
+    const moveItems: string[] = [];
+    const deleteItems: string[] = [];
+    const qtyUpdates: { id: string; qty: number }[] = [];
+
     for (const sItem of sourceItems) {
       const existingTargetItem = targetMap.get(itemKey(sItem));
 
       if (existingTargetItem && sameContext) {
-        await tx.orderItem.update({
-          where: { id: existingTargetItem.id },
-          data: { qty: existingTargetItem.qty + sItem.qty },
+        qtyUpdates.push({
+          id: existingTargetItem.id,
+          qty: existingTargetItem.qty + sItem.qty,
         });
 
         await tx.kitchenItem.updateMany({
@@ -104,16 +101,30 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
           data: { orderItemId: existingTargetItem.id },
         });
 
-        await tx.orderItem.delete({
-          where: { id: sItem.id },
-        });
+        deleteItems.push(sItem.id);
+      } else {
+        moveItems.push(sItem.id);
       }
-      else {
-        await tx.orderItem.update({
-          where: { id: sItem.id },
-          data: { orderId: target.id },
-        });
-      }
+    }
+
+    for (const q of qtyUpdates) {
+      await tx.orderItem.update({
+        where: { id: q.id },
+        data: { qty: q.qty },
+      });
+    }
+
+    if (moveItems.length > 0) {
+      await tx.orderItem.updateMany({
+        where: { id: { in: moveItems } },
+        data: { orderId: target.id },
+      });
+    }
+
+    if (deleteItems.length > 0) {
+      await tx.orderItem.deleteMany({
+        where: { id: { in: deleteItems } },
+      });
     }
 
     const sourceBill = await tx.bill.findFirst({
@@ -126,23 +137,28 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
       include: { addons: true },
     });
 
-    let mergedAddons: { typeId: string; quantity: number; amount: number }[] = [];
+    let mergedAddons: { typeId: string; quantity: number; amount: number }[] =
+      [];
 
     if (sourceBill) {
-      mergedAddons.push(...sourceBill.addons.map(a => ({
-        typeId: a.typeId,
-        quantity: a.quantity,
-        amount: a.amount
-      })));
+      mergedAddons.push(
+        ...sourceBill.addons.map((a) => ({
+          typeId: a.typeId,
+          quantity: a.quantity,
+          amount: a.amount,
+        }))
+      );
       await cancelBillForMerge(tx, sourceBill.id);
     }
 
     if (targetBill) {
-      mergedAddons.push(...targetBill.addons.map(a => ({
-        typeId: a.typeId,
-        quantity: a.quantity,
-        amount: a.amount
-      })));
+      mergedAddons.push(
+        ...targetBill.addons.map((a) => ({
+          typeId: a.typeId,
+          quantity: a.quantity,
+          amount: a.amount,
+        }))
+      );
       await cancelBillForMerge(tx, targetBill.id);
     }
 
@@ -211,12 +227,10 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
       data: { orderId: target.id },
     });
 
-    // if (target.status !== ORDER_STATUS.BILLING) {
-    //   await tx.order.update({
-    //     where: { id: target.id },
-    //     data: { status: ORDER_STATUS.CREATED },
-    //   });
-    // }
+    await tx.kitchenTicket.updateMany({
+      where: { orderId: target.id },
+      data: { isCapNotified: false },
+    });
 
     const tickets = await tx.kitchenTicket.findMany({
       where: { orderId: target.id },

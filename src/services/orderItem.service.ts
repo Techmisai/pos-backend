@@ -21,6 +21,7 @@ export async function addItemToOrder(input: AddItemInput) {
   }
 
   if (
+    order.status === ORDER_STATUS.BILLING ||
     order.status === ORDER_STATUS.COMPLETED ||
     order.status === ORDER_STATUS.CANCELLED ||
     order.status === ORDER_STATUS.MERGED
@@ -73,6 +74,7 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
   if (!item) throw new Error("Order item not found");
 
   if (
+    item.order.status === ORDER_STATUS.BILLING ||
     item.order.status === ORDER_STATUS.COMPLETED ||
     item.order.status === ORDER_STATUS.CANCELLED ||
     item.order.status === ORDER_STATUS.MERGED
@@ -80,9 +82,59 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
     throw new Error("Cannot modify completed/cancelled order");
   }
 
+  const cookedAgg = await prisma.kitchenItem.aggregate({
+    where: {
+      orderItemId: item.id,
+      status: { not: "CANCELLED" },
+    },
+    _sum: { qty: true },
+  });
+
+  const cookedQty = cookedAgg._sum.qty ?? 0;
+
   const newQty = item.qty + input.delta;
 
+  if (newQty < cookedQty) {
+    throw new Error("Cannot reduce below prepared quantity");
+  }
+
   if (newQty <= 0) {
+    if (cookedQty > 0) {
+      const lastTicket = await prisma.kitchenTicket.findFirst({
+        where: { orderId: item.orderId },
+        orderBy: { seq: "desc" },
+      });
+
+      if (!lastTicket) {
+        throw new Error("No kitchen ticket found for cancellation");
+      }
+
+      await prisma.kitchenItem.create({
+        data: {
+          kitchenId: lastTicket.id,
+          orderItemId: item.id,
+          qty: item.qty - cookedQty,
+          status: "CANCELLED",
+        },
+      });
+
+      await prisma.orderItem.update({
+        where: { id: item.id },
+        data: { qty: cookedQty },
+      });
+
+      await prisma.auditLog.create({
+        data: {
+          action: "CANCEL_REMAINING_ORDER_ITEM",
+          entityId: item.id,
+          reason: `Remaining quantity cancelled | orderId=${item.orderId}`,
+          performedByUserId: getCurrentUserId(),
+        },
+      });
+
+      return { cancelledRemaining: true };
+    }
+
     await prisma.orderItem.delete({
       where: { id: item.id },
     });
@@ -101,7 +153,7 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
 
   const updated = await prisma.orderItem.update({
     where: { id: item.id },
-    data: { qty: newQty },
+    data: { qty: { increment: input.delta } },
   });
 
   await prisma.auditLog.create({

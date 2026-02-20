@@ -83,6 +83,8 @@ model Order {
   mergedFrom   OrderMerge[] @relation("MergeTarget")
 
   @@unique([source, externalOrderId])
+  @@index([createdAt, status])
+  @@index([status])
 }
 
 enum OrderSource {
@@ -144,6 +146,10 @@ model Payment {
   createdAt DateTime @default(now())
 
   bill Bill @relation(fields: [billId], references: [id])
+
+  @@index([createdAt])
+  @@index([billId])
+  @@index([mode])
 }
 
 model Refund {
@@ -164,6 +170,7 @@ model Refund {
 
   @@index([orderId])
   @@index([billId])
+  @@index([createdAt])
 }
 
 model DayClose {
@@ -224,6 +231,9 @@ model KitchenTicket {
 
   order Order         @relation(fields: [orderId], references: [id])
   items KitchenItem[]
+
+  @@index([status, createdAt])
+  @@index([orderId, status])
 }
 
 model KitchenItem {
@@ -236,6 +246,9 @@ model KitchenItem {
 
   kitchen   KitchenTicket @relation(fields: [kitchenId], references: [id])
   orderItem OrderItem     @relation(fields: [orderItemId], references: [id])
+
+  @@index([kitchenId, status])
+  @@index([orderItemId])
 }
 
 model Setting {
@@ -248,6 +261,7 @@ model AddonType {
   id        String   @id @default(cuid())
   name      String
   amount    Int      // fixed rupees
+  isGstApplicable Boolean @default(true)
   isActive  Boolean  @default(true)
   isDeleted Boolean  @default(false)
   sortOrder Int      @default(0)

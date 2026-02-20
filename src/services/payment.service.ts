@@ -21,7 +21,21 @@ export async function addPayment(
   const paidSoFar = bill.payments.reduce((s, p) => s + p.amount, 0);
   const newTotalPaid = paidSoFar + amount;
 
-  const status = newTotalPaid >= bill.total ? "PAID" : "PARTIAL";
+  const status = newTotalPaid >= bill.total ? "PAID" : "UNPAID";
+
+  const order = await prisma.order.findUnique({
+    where: { id: bill.orderId },
+    select: { status: true },
+  });
+
+  if (
+    !order ||
+    order.status === "CANCELLED" ||
+    order.status === "COMPLETED" ||
+    order.status === "MERGED"
+  ) {
+    throw new Error("Order is closed. Cannot accept payment.");
+  }
 
   const payment = await prisma.payment.create({
     data: { billId, amount, mode: mode.trim() },

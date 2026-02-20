@@ -6,32 +6,41 @@ export async function recalculateBill(billId: string) {
   const bill = await prisma.bill.findUnique({
     where: { id: billId },
     include: {
-      order: true,
-      addons: true,
+      order: {
+        include: {
+          items: {
+            select: { qty: true, price: true, isParcelOrigin: true },
+          },
+        },
+      },
+      addons: { include: { type: true } },
+      payments: true,
     },
   });
 
   if (!bill) throw new Error("Bill not found");
 
-  const items = await prisma.orderItem.findMany({
-    where: { orderId: bill.orderId },
-    select: { qty: true, price: true, isParcelOrigin: true },
-  });
+  const items = bill.order.items;
 
   if (items.length === 0) throw new Error("Order has no items");
 
-  const addonTotal = bill.addons.reduce(
-    (sum, a) => sum + a.quantity * a.amount,
-    0
-  );
+  let taxableAddonTotal = 0;
+  let nonTaxableAddonTotal = 0;
+
+  for (const a of bill.addons) {
+    const total = a.quantity * a.amount;
+    if (a.type.isGstApplicable) taxableAddonTotal += total;
+    else nonTaxableAddonTotal += total;
+  }
 
   const amounts = await calculateBillAmounts({
     order: bill.order,
     items,
-    addonTotal,
+    taxableAddonTotal,
+    nonTaxableAddonTotal,
   });
 
-  await prisma.bill.update({
+  const updatedBill = await prisma.bill.update({
     where: { id: billId },
     data: {
       subtotal: amounts.subtotal,
@@ -41,10 +50,6 @@ export async function recalculateBill(billId: string) {
       gstAmount: amounts.gstAmount,
       total: amounts.total,
     },
-  });
-
-  const fullBill = await prisma.bill.findUnique({
-    where: { id: billId },
     include: {
       addons: { include: { type: true } },
       payments: true,
@@ -55,43 +60,51 @@ export async function recalculateBill(billId: string) {
     entityType: "BILL",
     entityId: billId,
     action: "UPDATE",
-    payload: fullBill,
+    payload: updatedBill,
   });
 
-  return fullBill;
+  return updatedBill;
 }
 
 export async function recalculateBillTx(tx: any, billId: string) {
   const bill = await tx.bill.findUnique({
     where: { id: billId },
     include: {
-      order: true,
-      addons: true,
+      order: {
+        include: {
+          items: {
+            select: { qty: true, price: true, isParcelOrigin: true },
+          },
+        },
+      },
+      addons: { include: { type: true } },
+      payments: true,
     },
   });
 
   if (!bill) throw new Error("Bill not found");
 
-  const items = await tx.orderItem.findMany({
-    where: { orderId: bill.orderId },
-    select: { qty: true, price: true, isParcelOrigin: true },
-  });
+  const items = bill.order.items;
 
   if (items.length === 0) throw new Error("Order has no items");
 
-  const addonTotal = bill.addons.reduce(
-    (sum: number, a: { quantity: number; amount: number }) =>
-      sum + a.quantity * a.amount,
-    0
-  );
+  let taxableAddonTotal = 0;
+  let nonTaxableAddonTotal = 0;
+
+  for (const a of bill.addons) {
+    const total = a.quantity * a.amount;
+    if (a.type.isGstApplicable) taxableAddonTotal += total;
+    else nonTaxableAddonTotal += total;
+  }
 
   const amounts = await calculateBillAmounts({
     order: bill.order,
     items,
-    addonTotal,
+    taxableAddonTotal,
+    nonTaxableAddonTotal,
   });
 
-  await tx.bill.update({
+  return tx.bill.update({
     where: { id: billId },
     data: {
       subtotal: amounts.subtotal,
@@ -101,10 +114,6 @@ export async function recalculateBillTx(tx: any, billId: string) {
       gstAmount: amounts.gstAmount,
       total: amounts.total,
     },
-  });
-
-  return tx.bill.findUnique({
-    where: { id: billId },
     include: {
       addons: { include: { type: true } },
       payments: true,

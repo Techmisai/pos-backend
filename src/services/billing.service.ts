@@ -32,7 +32,8 @@ export async function createBillFromOrder(orderId: string) {
   const amounts = await calculateBillAmounts({
     order,
     items,
-    addonTotal: 0,
+    taxableAddonTotal: 0,
+    nonTaxableAddonTotal: 0,
   });
 
   const bill = await prisma.$transaction(async (tx) => {
@@ -94,14 +95,14 @@ export async function cancelBill(billId: string, reason: string) {
 
   if (!bill) throw new Error("Bill not found");
 
-  const refundedAmount = bill.payments.reduce((s, p) => s + p.amount, 0);
+  for (const p of bill.payments) {
+    if (p.amount <= 0) continue;
 
-  if (refundedAmount > 0) {
     await prisma.payment.create({
       data: {
         billId,
-        amount: -refundedAmount,
-        mode: "REFUND",
+        amount: -p.amount,
+        mode: p.mode,
       },
     });
   }
@@ -157,14 +158,14 @@ export async function cancelBillForMerge(tx: any, billId: string) {
 
   if (!bill) return;
 
-  const refundedAmount = bill.payments.reduce((s: number, p: any) => s + p.amount, 0);
+  for (const p of bill.payments) {
+    if (p.amount <= 0) continue;
 
-  if (refundedAmount > 0) {
-    await tx.payment.create({
+    await prisma.payment.create({
       data: {
         billId,
-        amount: -refundedAmount,
-        mode: "REFUND",
+        amount: -p.amount,
+        mode: p.mode,
       },
     });
   }

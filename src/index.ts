@@ -401,11 +401,53 @@ app.delete("/orders/items/:orderItemId", async (req, res) => {
 
     await assertPosEditableOrder(orderItem.orderId);
 
+    const cookedAgg = await prisma.kitchenItem.aggregate({
+      where: {
+        orderItemId: orderItem.id,
+        status: { not: "CANCELLED" },
+      },
+      _sum: { qty: true },
+    });
+
+    const cookedQty = cookedAgg._sum.qty ?? 0;
+
+    if (cookedQty > 0) {
+      const remaining = orderItem.qty - cookedQty;
+
+      if (remaining > 0) {
+        const lastTicket = await prisma.kitchenTicket.findFirst({
+          where: { orderId: orderItem.orderId },
+          orderBy: { seq: "desc" },
+        });
+
+        if (!lastTicket) {
+          return res.status(400).json({ error: "No kitchen ticket found" });
+        }
+
+        await prisma.kitchenItem.create({
+          data: {
+            kitchenId: lastTicket.id,
+            orderItemId: orderItem.id,
+            qty: remaining,
+            status: "CANCELLED",
+          },
+        });
+      }
+
+      await prisma.orderItem.update({
+        where: { id: orderItem.id },
+        data: { qty: cookedQty },
+      });
+
+      return res.json({ cancelledRemaining: true });
+    }
+
     await prisma.orderItem.delete({
       where: { id: orderItemId },
     });
 
-    res.json({ success: true });
+    res.json({ removed: true });
+
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
@@ -1915,75 +1957,81 @@ app.post("/kitchen/send/:orderId", async (req, res) => {
 
   const { orderId } = req.params;
 
-  const order = await prisma.order.findUnique({
-    where: { id: orderId },
-    include: { items: true },
-  });
+  const result = await prisma.$transaction(async (tx) => {
 
-  if (!order) {
-    return res.status(404).json({ error: "Order not found" });
-  }
+    const order = await tx.order.findUnique({
+      where: { id: orderId },
+      include: { items: true },
+    });
 
-  const previousKitchenItems = await prisma.kitchenItem.findMany({
-    where: { kitchen: { orderId } },
-    select: { orderItemId: true, qty: true },
-  });
-
-  const sentQtyMap = new Map<string, number>();
-  for (const item of previousKitchenItems) {
-    sentQtyMap.set(
-      item.orderItemId,
-      (sentQtyMap.get(item.orderItemId) ?? 0) + item.qty
-    );
-  }
-
-  const deltaItems: { orderItemId: string; qty: number }[] = [];
-
-  for (const orderItem of order.items) {
-    const alreadySent = sentQtyMap.get(orderItem.id) ?? 0;
-    const delta = orderItem.qty - alreadySent;
-
-    if (delta > 0) {
-      deltaItems.push({
-        orderItemId: orderItem.id,
-        qty: delta,
-      });
+    if (!order) {
+      throw new Error("Order not found");
     }
-  }
 
-  if (deltaItems.length === 0) {
-    return res.json({ skipped: true });
-  }
+    const previousKitchenItems = await tx.kitchenItem.findMany({
+      where: { kitchen: { orderId } },
+      select: { orderItemId: true, qty: true },
+    });
 
-  const lastTicket = await prisma.kitchenTicket.findFirst({
-    where: { orderId },
-    orderBy: { seq: "desc" },
+    const sentQtyMap = new Map<string, number>();
+    for (const item of previousKitchenItems) {
+      sentQtyMap.set(
+        item.orderItemId,
+        (sentQtyMap.get(item.orderItemId) ?? 0) + item.qty
+      );
+    }
+
+    const deltaItems: { orderItemId: string; qty: number }[] = [];
+
+    for (const orderItem of order.items) {
+      const alreadySent = sentQtyMap.get(orderItem.id) ?? 0;
+      const delta = orderItem.qty - alreadySent;
+
+      if (delta > 0) {
+        deltaItems.push({
+          orderItemId: orderItem.id,
+          qty: delta,
+        });
+      }
+    }
+
+    if (deltaItems.length === 0) {
+      return { skipped: true };
+    }
+
+    const lastTicket = await tx.kitchenTicket.findFirst({
+      where: { orderId },
+      orderBy: { seq: "desc" },
+      select: { seq: true },
+    });
+
+    const ticket = await tx.kitchenTicket.create({
+      data: {
+        orderId,
+        seq: (lastTicket?.seq ?? 0) + 1,
+        status: "OPEN",
+        isCapNotified: false,
+      },
+    });
+
+    await tx.kitchenItem.createMany({
+      data: deltaItems.map((i) => ({
+        kitchenId: ticket.id,
+        orderItemId: i.orderItemId,
+        qty: i.qty,
+        status: "PENDING",
+      })),
+    });
+
+    await tx.order.update({
+      where: { id: orderId },
+      data: { status: "CREATED" },
+    });
+
+    return { ticketId: ticket.id };
   });
 
-  const ticket = await prisma.kitchenTicket.create({
-    data: {
-      orderId,
-      seq: (lastTicket?.seq ?? 0) + 1,
-      status: "OPEN",
-      isCapNotified: false,
-    },
-  });
-
-  await prisma.kitchenItem.createMany({
-    data: deltaItems.map((i) => ({
-      kitchenId: ticket.id,
-      orderItemId: i.orderItemId,
-      qty: i.qty,
-      status: "PENDING",
-    })),
-  });
-
-  await prisma.order.update({
-    where: { id: orderId },
-    data: { status: "CREATED" },
-  });
-
-  res.json({ ticketId: ticket.id });
+  res.json(result);
 });
 
 app.get("/kitchen/orders", async (_req, res) => {
@@ -2000,13 +2048,32 @@ app.get("/kitchen/orders", async (_req, res) => {
         },
       },
     },
-    include: {
-      order: true,
+    select: {
+      id: true,
+      seq: true,
+      createdAt: true,
+      orderId: true,
+      order: {
+        select: {
+          id: true,
+          tableNo: true,
+          orderType: true,
+        },
+      },
       items: {
-        include: {
+        select: {
+          id: true,
+          qty: true,
+          status: true,
           orderItem: {
-            include: {
-              menuItem: true,
+            select: {
+              id: true,
+              menuItem: {
+                select: {
+                  id: true,
+                  name: true,
+                },
+              },
             },
           },
         },

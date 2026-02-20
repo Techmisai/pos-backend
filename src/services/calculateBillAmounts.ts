@@ -5,13 +5,15 @@ import { getSetting, GstSetting } from "./settings.service";
 type CalcInput = {
   order: any;
   items: { qty: number; price: number; isParcelOrigin?: boolean }[];
-  addonTotal?: number;
+  taxableAddonTotal?: number;
+  nonTaxableAddonTotal?: number;
 };
 
 export async function calculateBillAmounts({
   order,
   items,
-  addonTotal = 0,
+  taxableAddonTotal = 0,
+  nonTaxableAddonTotal = 0,
 }: CalcInput) {
 
   let itemsSubtotal = 0;
@@ -23,7 +25,7 @@ export async function calculateBillAmounts({
     if (i.isParcelOrigin) parcelSubtotal += line;
   }
 
-  const subtotal = itemsSubtotal + addonTotal;
+  const subtotal = itemsSubtotal + taxableAddonTotal + nonTaxableAddonTotal;
 
   const standardParcel = await getSetting<{
     enabled: boolean;
@@ -76,8 +78,8 @@ export async function calculateBillAmounts({
     priceIncludesTax: false,
   });
 
-  const gstBase = subtotal + parcelCharge;
-  const payableBase = gstBase + serviceCharge;
+  const gstBase = itemsSubtotal + taxableAddonTotal + parcelCharge;
+  const payableBase = gstBase + serviceCharge + nonTaxableAddonTotal;
 
   let gstRate = 0;
   let gstAmount = 0;
@@ -94,7 +96,7 @@ export async function calculateBillAmounts({
     );
 
     gstAmount = result.gstAmount;
-    total = result.total + serviceCharge;
+    total = result.total + serviceCharge + nonTaxableAddonTotal;
   }
 
   return {

@@ -75,6 +75,32 @@ export async function refundOrder(input: {
       },
     });
 
+    if (billId) {
+      await tx.payment.create({
+        data: {
+          billId,
+          amount: -amount,
+          mode: "REFUND",
+        },
+      });
+    }
+
+    const targetBillId =
+      billId ??
+      order.bills.find(b => b.status === "PAID")?.id;
+
+    if (!targetBillId) {
+      throw new Error("No valid paid bill found for refund accounting");
+    }
+
+    await tx.payment.create({
+      data: {
+        billId: targetBillId,
+        amount: -amount,
+        mode: mode,
+      },
+    });
+
     await tx.auditLog.create({
       data: {
         action: "REFUND_ORDER",
