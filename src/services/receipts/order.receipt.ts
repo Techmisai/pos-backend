@@ -15,7 +15,8 @@ import { SETTINGS_DEFAULTS } from "../settings.default";
 
 export async function generateOrderReceipt(
   orderId: string,
-  res: Response
+  res: Response,
+  options?: { isPreview?: boolean }
 ): Promise<void> {
   const order = await prisma.order.findUnique({
     where: { id: orderId },
@@ -42,7 +43,7 @@ export async function generateOrderReceipt(
     return;
   }
 
-  if (order.status !== "COMPLETED") {
+  if (order.status !== "COMPLETED" && !options?.isPreview) {
     res.status(400).json({
       error: "Receipt can be generated only for completed orders",
     });

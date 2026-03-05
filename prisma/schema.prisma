@@ -81,6 +81,8 @@ model Order {
 
   mergedInto   OrderMerge[] @relation("MergeSource")
   mergedFrom   OrderMerge[] @relation("MergeTarget")
+  mappedParcel   OrderMapping[] @relation("DineInMapping")
+  mappedDineIn   OrderMapping[] @relation("ParcelMapping")
 
   @@unique([source, externalOrderId])
   @@index([createdAt, status])
@@ -296,6 +298,20 @@ model OrderMerge {
 
   @@index([sourceOrderId])
   @@index([targetOrderId])
+}
+
+model OrderMapping {
+  id            String   @id @default(uuid())
+
+  dineInOrderId String
+  parcelOrderId String
+
+  dineInOrder Order @relation("DineInMapping", fields: [dineInOrderId], references: [id])
+  parcelOrder Order @relation("ParcelMapping", fields: [parcelOrderId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@unique([dineInOrderId])
 }
 
 model ExternalMenuMap {

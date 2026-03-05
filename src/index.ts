@@ -45,6 +45,8 @@ import { mergeOrders } from "./services/orderMerge.service";
 import { hasActiveBill } from "./guards/activeBillCheck";
 import { getDeviceConfig, updateDeviceConfig } from "./config/deviceConfig";
 import { requireRegisteredPOS } from "./guards/posRegistration.guard";
+import { mergeMappedParcelBeforeBilling } from "./services/mergeMappedParcel.service";
+import { getOrCreateParcelOrder } from "./services/parcelMapping.service";
 
 const app = express();
 const PORT = 3000;
@@ -235,7 +237,10 @@ app.get("/billing/:billId/receipt", async (req, res) => {
 });
 
 app.get("/order/:orderId/receipt", async (req, res) => {
-  await generateOrderReceipt(req.params.orderId, res);
+  const isPreview =
+    String(req.query.isPreview ?? "false").toLowerCase() === "true";
+
+  await generateOrderReceipt(req.params.orderId, res, { isPreview });
 });
 
 // ───── AUTH GUARDS (GLOBAL) ─────
@@ -257,6 +262,15 @@ app.post("/orders", async (req, res) => {
 
   const order = await createOrder({ orderType, tableNo, qoType });
   res.json(order);
+});
+
+app.post("/orders/:orderId/parcel", async (req, res) => {
+  try {
+    const parcel = await getOrCreateParcelOrder(req.params.orderId);
+    res.json(parcel);
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 app.get("/orders/:orderId/with-bill", async (req, res) => {
@@ -671,13 +685,50 @@ app.post("/orders/merge", async (req, res) => {
 
 // ───── BILL MANAGEMENT ─────
 
+// app.post("/orders/:orderId/bill", async (req, res) => {
+//   const { orderId } = req.params;
+
+//   try {
+//     const bill = await createBillFromOrder(orderId);
+//     res.json(bill);
+//   } catch (e: any) {
+//     res.status(400).json({ error: e.message });
+//   }
+// });
+
 app.post("/orders/:orderId/bill", async (req, res) => {
   const { orderId } = req.params;
 
   try {
+    const existing = await prisma.bill.findFirst({
+      where: {
+        orderId,
+        status: { in: ["UNPAID", "PAID"] },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    if (existing) {
+      return res.json(existing);
+    }
+
+    await mergeMappedParcelBeforeBilling(orderId);
     const bill = await createBillFromOrder(orderId);
     res.json(bill);
+
   } catch (e: any) {
+    const existing = await prisma.bill.findFirst({
+      where: {
+        orderId,
+        status: { in: ["UNPAID", "PAID"] },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    if (existing) {
+      return res.json(existing);
+    }
+
     res.status(400).json({ error: e.message });
   }
 });
@@ -2074,6 +2125,7 @@ app.get("/kitchen/orders", async (_req, res) => {
           orderItem: {
             select: {
               id: true,
+              isParcelOrigin: true,
               menuItem: {
                 select: {
                   id: true,
@@ -2992,7 +3044,7 @@ app.get("/reports/refunds", async (req, res) => {
 
 ///////////////////////////////////////////////////////////////
 
-app.listen(PORT, "0.0.0.0", () => {
+app.listen(PORT, () => {
   console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);
 });
 
