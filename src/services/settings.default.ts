@@ -45,9 +45,10 @@ export const SETTINGS_DEFAULTS = {
     minimum: 25,
   },
 
-  qoType: 1,
+  qoType: 2,
   parcelPriceInclusive: true,
   premiumPriceInclusive: true,
+  selfServicePriceInclusive: true,
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS_DEFAULTS;

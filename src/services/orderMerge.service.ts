@@ -62,6 +62,14 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
 
     const sourceItems = await tx.orderItem.findMany({
       where: { orderId: source.id },
+      select: {
+        id: true,
+        menuItemId: true,
+        qty: true,
+        price: true,
+        isParcelOrigin: true,
+        priceSource: true
+      }
     });
 
     const targetItems = await tx.orderItem.findMany({
@@ -73,6 +81,7 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
         i.menuItemId,
         i.price,
         i.isParcelOrigin ? 1 : 0,
+        i.priceSource ?? "NORMAL"
       ].join("|");
     }
 

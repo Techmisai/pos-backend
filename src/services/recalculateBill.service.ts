@@ -9,7 +9,7 @@ export async function recalculateBill(billId: string) {
       order: {
         include: {
           items: {
-            select: { qty: true, price: true, isParcelOrigin: true },
+            select: { qty: true, price: true, isParcelOrigin: true, priceSource: true },
           },
         },
       },
@@ -73,7 +73,7 @@ export async function recalculateBillTx(tx: any, billId: string) {
       order: {
         include: {
           items: {
-            select: { qty: true, price: true, isParcelOrigin: true },
+            select: { qty: true, price: true, isParcelOrigin: true, priceSource: true },
           },
         },
       },

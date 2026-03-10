@@ -50,7 +50,7 @@ export async function seedSettings() {
     },
     {
       key: "qoType",
-      value: 1,
+      value: 2,
     },
     {
       key: "parcelPriceInclusive",
@@ -58,6 +58,10 @@ export async function seedSettings() {
     },
     {
       key: "premiumPriceInclusive",
+      value: true,
+    },
+    {
+      key: "selfServicePriceInclusive",
       value: true,
     },
   ];

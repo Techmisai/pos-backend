@@ -293,7 +293,7 @@ app.patch("/orders/:orderId/delivery-complete", async (req, res) => {
 
 app.post("/orders/:orderId/items", async (req, res) => {
   const { orderId } = req.params;
-  const { menuItemId, qty } = req.body;
+  const { menuItemId, qty, isPremium = false, isSelfService = false } = req.body;
 
   await assertPosEditableOrder(orderId);
 
@@ -309,15 +309,15 @@ app.post("/orders/:orderId/items", async (req, res) => {
     return res.status(404).json({ error: "Order not found" });
   }
 
-  const parcelPriceInclusive = await getSetting<boolean>(
-    "parcelPriceInclusive",
-    SETTINGS_DEFAULTS.parcelPriceInclusive
-  );
-
-  const premiumPriceInclusive = await getSetting<boolean>(
-    "premiumPriceInclusive",
-    SETTINGS_DEFAULTS.premiumPriceInclusive
-  );
+  const [
+    parcelPriceInclusive,
+    premiumPriceInclusive,
+    selfServicePriceInclusive
+  ] = await Promise.all([
+    getSetting<boolean>("parcelPriceInclusive", SETTINGS_DEFAULTS.parcelPriceInclusive),
+    getSetting<boolean>("premiumPriceInclusive", SETTINGS_DEFAULTS.premiumPriceInclusive),
+    getSetting<boolean>("selfServicePriceInclusive", SETTINGS_DEFAULTS.selfServicePriceInclusive)
+  ]);
 
   const menuItem = await prisma.menuItem.findUnique({
     where: { id: menuItemId },
@@ -332,23 +332,35 @@ app.post("/orders/:orderId/items", async (req, res) => {
   }
 
   let finalPrice = menuItem.price;
-  let priceSource: "NORMAL" | "PARCEL" | "PREMIUM" = "NORMAL";
+  let priceSource: "NORMAL" | "PARCEL" | "PREMIUM" | "SELF_SERVICE" = "NORMAL";
 
-  if (
+  const isParcel =
     order.orderType === "QO" &&
-    order.qoType === "PARCEL" &&
-    parcelPriceInclusive
-  ) {
+    order.qoType === "PARCEL";
+
+  if (isParcel && parcelPriceInclusive) {
     finalPrice = menuItem.parcelPrice ?? menuItem.price;
     priceSource = "PARCEL";
-  } 
+  }
+
+  else if (isPremium && premiumPriceInclusive) {
+    finalPrice = menuItem.premiumPrice ?? menuItem.price;
+    priceSource = "PREMIUM";
+  }
+
+  else if (isSelfService && selfServicePriceInclusive) {
+    finalPrice = menuItem.selfServicePrice ?? menuItem.price;
+    priceSource = "SELF_SERVICE";
+  }
+
   else if (
+    premiumPriceInclusive &&
     order.orderType === "DINE_IN" &&
-    order.tableNo &&
-    premiumPriceInclusive
+    order.tableNo
   ) {
-    const table = await prisma.table.findFirst({
+    const table = await prisma.table.findUnique({
       where: { name: order.tableNo },
+      select: { isPremium: true }
     });
 
     if (table?.isPremium) {
@@ -357,15 +369,12 @@ app.post("/orders/:orderId/items", async (req, res) => {
     }
   }
 
-  const isParcelOrigin =
-    order.orderType === "QO" && order.qoType === "PARCEL";
-
   const item = await addItemToOrder({
     orderId,
     menuItemId,
     qty,
     price: finalPrice,
-    isParcelOrigin,
+    isParcelOrigin: isParcel,
     priceSource,
   });
 
@@ -918,7 +927,7 @@ app.delete("/addon-types/:id", async (req, res) => {
 
 app.post("/categories", async (req, res) => {
   try {
-    const { name } = req.body;
+    const { name } = req.body;  
 
     if (!name || !name.trim()) {
       return res.status(400).json({ error: "Name required" });
@@ -1007,6 +1016,7 @@ app.post("/menu/items", async (req, res) => {
     price,
     parcelPrice,
     premiumPrice,
+    selfServicePrice,
     session,
     categoryId,
     isEnabled = true,
@@ -1032,6 +1042,7 @@ app.post("/menu/items", async (req, res) => {
   const nextSerialNo = lastItem ? lastItem.serialNo + 1 : 1;
   const finalParcelPrice = parcelPrice !== undefined ? parcelPrice : price;
   const finalPremiumPrice = premiumPrice !== undefined ? premiumPrice : price;
+  const finalSelfServicePrice = selfServicePrice !== undefined ? selfServicePrice : price;
 
   const item = await prisma.menuItem.create({
     data: {
@@ -1040,6 +1051,7 @@ app.post("/menu/items", async (req, res) => {
       price,
       parcelPrice: finalParcelPrice,
       premiumPrice: finalPremiumPrice,
+      selfServicePrice: finalSelfServicePrice,
       session,
       isEnabled,
       categoryId,
@@ -1068,7 +1080,7 @@ app.post("/menu/items", async (req, res) => {
 
 app.patch("/menu/items/:id", async (req, res) => {
   const { id } = req.params;
-  const { name, price, parcelPrice, premiumPrice, session, categoryId } = req.body;
+  const { name, price, parcelPrice, premiumPrice, selfServicePrice, session, categoryId } = req.body;
 
   const existing = await prisma.menuItem.findUnique({
     where: { id },
@@ -1112,6 +1124,18 @@ app.patch("/menu/items/:id", async (req, res) => {
     updatedPremiumPrice = premiumPrice;
   }
 
+  let updatedSelfServicePrice = existing.selfServicePrice;
+
+  if (price !== undefined) {
+    if (existing.selfServicePrice === existing.price) {
+      updatedSelfServicePrice = price;
+    }
+  }
+
+  if (selfServicePrice !== undefined) {
+    updatedSelfServicePrice = selfServicePrice;
+  }
+
   const item = await prisma.menuItem.update({
     where: { id },
     data: {
@@ -1121,6 +1145,7 @@ app.patch("/menu/items/:id", async (req, res) => {
       ...(categoryId !== undefined && { categoryId }),
       parcelPrice: updatedParcelPrice,
       premiumPrice: updatedPremiumPrice,
+      selfServicePrice: updatedSelfServicePrice,
     },
     include: { category: true },
   });

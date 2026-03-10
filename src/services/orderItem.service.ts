@@ -8,7 +8,7 @@ type AddItemInput = {
   qty: number;
   price: number;
   isParcelOrigin?: boolean;
-  priceSource?: "NORMAL" | "PARCEL" | "PREMIUM";
+  priceSource?: "NORMAL" | "PARCEL" | "PREMIUM" | "SELF_SERVICE";
 };
 
 export async function addItemToOrder(input: AddItemInput) {

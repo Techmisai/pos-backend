@@ -70,14 +70,17 @@ function center(text: string, width = 32): string {
   return " ".repeat(padding) + text;
 }
 
-function groupItems(items: (OrderItem & { menuItem: MenuItem })[]) {
+function groupItems(
+  items: (OrderItem & { menuItem: MenuItem; priceSource: string })[]
+) {
   const map = new Map<string, (OrderItem & { menuItem: MenuItem })[]>();
 
   for (const i of items) {
     const key = [
       i.menuItemId,
       i.price,
-      i.isParcelOrigin ? 1 : 0
+      i.isParcelOrigin ? 1 : 0,
+      i.priceSource ?? "NORMAL"
     ].join("|");
 
     if (!map.has(key)) map.set(key, []);

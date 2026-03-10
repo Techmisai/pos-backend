@@ -17,7 +17,7 @@ export async function createOrder(input: CreateOrderInput) {
   const sessionSnapshot = activeSession?.name ?? "UNKNOWN";
 
   if (input.orderType === "QO") {
-    if (!input.qoType || !["PARCEL", "SELF_SERVICE"].includes(input.qoType)) {
+    if (!input.qoType || !["PARCEL", "REGULAR"].includes(input.qoType)) {
       throw new Error("Invalid QO type");
     }
   }

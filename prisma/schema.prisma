@@ -46,6 +46,7 @@ model MenuItem {
   price           Int
   parcelPrice     Int?
   premiumPrice     Int?
+  selfServicePrice Int?
   isEnabled       Boolean  @default(true)
   isActive        Boolean  @default(true)
   sessionOverride Boolean  @default(false)
@@ -99,6 +100,7 @@ enum PriceSource {
   NORMAL
   PARCEL
   PREMIUM
+  SELF_SERVICE
 }
 
 model OrderItem {

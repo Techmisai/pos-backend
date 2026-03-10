@@ -117,8 +117,9 @@ export async function seedMenuItems() {
         serialNo: i + 1,
         name: item.name,
         price: item.price,
-        parcelPrice: Math.round(item.price * 1.1),
-        premiumPrice: Math.round(item.price * 1.2),
+        parcelPrice: Math.round(item.price * 1.2),
+        premiumPrice: Math.round(item.price * 1.3),
+        selfServicePrice: Math.round(item.price * 1.1),
         session:
           i < 20
             ? SESSIONS.BREAKFAST
