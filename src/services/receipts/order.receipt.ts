@@ -70,6 +70,22 @@ function center(text: string, width = 32): string {
   return " ".repeat(padding) + text;
 }
 
+function formatItemLine(
+  name: string,
+  qty: number,
+  price: number,
+  width = 32
+) {
+  const total = qty * price;
+
+  const left = `${name} ${qty}x`;
+  const right = `₹${total}`;
+
+  const space = Math.max(1, width - left.length - right.length);
+
+  return left + " ".repeat(space) + right;
+}
+
 function groupItems(
   items: (OrderItem & { menuItem: MenuItem; priceSource: string })[]
 ) {
@@ -153,8 +169,13 @@ export function buildOrderInvoiceText(
     for (const g of groupItems(dineItems)) {
       const total = g.qty * g.item.price;
       foodTotal += total;
-      lines.push(g.item.menuItem.name);
-      lines.push(`  ${g.qty} x ${money(g.item.price)} = ${money(total)}`);
+      lines.push(
+        formatItemLine(
+          g.item.menuItem.name,
+          g.qty,
+          g.item.price
+        )
+      );
     }
 
     lines.push("--------------------------------");
@@ -167,8 +188,13 @@ export function buildOrderInvoiceText(
     for (const g of groupItems(parcelItems)) {
       const total = g.qty * g.item.price;
       foodTotal += total;
-      lines.push(g.item.menuItem.name);
-      lines.push(`  ${g.qty} x ${money(g.item.price)} = ${money(total)}`);
+      lines.push(
+        formatItemLine(
+          g.item.menuItem.name,
+          g.qty,
+          g.item.price
+        )
+      );
     }
 
     lines.push("--------------------------------");
