@@ -3,6 +3,7 @@ export const USER_ROLES = {
   OWNER: "owner",
   CAPTAIN: "captain",
   KITCHEN_USER: "kitchenUser",
+  WAITER: "waiter"
 } as const;
 
 export type UserRole =

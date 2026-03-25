@@ -583,7 +583,7 @@ app.get("/orders/:orderId/bill", async (req, res) => {
 
 app.post("/orders/:orderId/cancel", async (req, res) => {
   const { orderId } = req.params;
-  const { reason } = req.body;
+  const reason = req.body?.reason ?? "Cancelled";
 
   try {
     const o = await cancelOrder(orderId, reason);
@@ -667,6 +667,109 @@ app.get("/orders/today", async (_req, res) => {
   */
 
   res.json(sorted);
+});
+
+app.patch("/orders/:orderId/qo-price-mode", async (req, res) => {
+  const { orderId } = req.params;
+  const { qoPriceMode } = req.body;
+
+  const allowed = ["NORMAL", "PARCEL", "PREMIUM", "SELF_SERVICE"];
+
+  if (!allowed.includes(qoPriceMode)) {
+    return res.status(400).json({
+      error: "Invalid qoPriceMode",
+    });
+  }
+
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    return res.status(404).json({
+      error: "Order not found",
+    });
+  }
+
+  if (order.orderType !== "QO") {
+    return res.status(400).json({
+      error: "qoPriceMode only allowed for QO orders",
+    });
+  }
+
+  const updated = await prisma.order.update({
+    where: { id: orderId },
+    data: { qoPriceMode },
+  });
+
+  res.json(updated);
+});
+
+app.patch("/orders/:orderId/assignments", async (req, res) => {
+  const { orderId } = req.params;
+  const { cashierId, waiterId } = req.body;
+
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    return res.status(404).json({
+      error: "Order not found",
+    });
+  }
+
+  try {
+    await prisma.$transaction(async (tx) => {
+
+      if (cashierId) {
+        await tx.orderAssignment.upsert({
+          where: {
+            orderId_role: {
+              orderId,
+              role: "CASHIER",
+            },
+          },
+          update: { userId: cashierId },
+          create: {
+            orderId,
+            userId: cashierId,
+            role: "CASHIER",
+          },
+        });
+      }
+
+      if (waiterId) {
+        await tx.orderAssignment.upsert({
+          where: {
+            orderId_role: {
+              orderId,
+              role: "WAITER",
+            },
+          },
+          update: { userId: waiterId },
+          create: {
+            orderId,
+            userId: waiterId,
+            role: "WAITER",
+          },
+        });
+      }
+
+    });
+
+    const assignments = await prisma.orderAssignment.findMany({
+      where: { orderId },
+      include: { user: true },
+    });
+
+    res.json(assignments);
+
+  } catch (e: any) {
+    res.status(400).json({
+      error: e.message,
+    });
+  }
 });
 
 app.post("/orders/merge", async (req, res) => {
@@ -2653,6 +2756,77 @@ app.get("/dashboard/summary", async (_req, res) => {
     lastDayClose,
     audits,
   });
+});
+
+app.get("/dashboard/sales-graph", async (_req, res) => {
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const payments = await prisma.payment.findMany({
+    where: {
+      createdAt: { gte: todayStart },
+      amount: { gt: 0 },
+    },
+    select: {
+      amount: true,
+      createdAt: true,
+    },
+  });
+
+  const buckets: Record<string, number> = {};
+
+  payments.forEach((p) => {
+    const hour = p.createdAt.getHours().toString().padStart(2, "0") + ":00";
+
+    if (!buckets[hour]) buckets[hour] = 0;
+    buckets[hour] += p.amount;
+  });
+
+  const graph = Object.entries(buckets).map(([time, sales]) => ({
+    time,
+    sales,
+  }));
+
+  res.json(graph);
+});
+
+app.get("/dashboard/top-items", async (_req, res) => {
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const items = await prisma.orderItem.groupBy({
+    by: ["menuItemId"],
+    where: {
+      order: {
+        createdAt: { gte: todayStart },
+        status: { not: "CANCELLED" },
+      },
+    },
+    _sum: {
+      qty: true,
+    },
+    orderBy: {
+      _sum: { qty: "desc" },
+    },
+    take: 10,
+  });
+
+  const menuItems = await prisma.menuItem.findMany({
+    where: {
+      id: { in: items.map((i) => i.menuItemId) },
+    },
+  });
+
+  const result = items.map((i) => {
+    const menu = menuItems.find((m) => m.id === i.menuItemId);
+
+    return {
+      name: menu?.name ?? "Unknown",
+      qty: i._sum.qty ?? 0,
+    };
+  });
+
+  res.json(result);
 });
 
 app.get("/reports/day-closes", async (_req, res) => {

@@ -46,6 +46,7 @@ export const SETTINGS_DEFAULTS = {
   },
 
   qoType: 2,
+  classicUi: true,
   parcelPriceInclusive: true,
   premiumPriceInclusive: true,
   selfServicePriceInclusive: true,

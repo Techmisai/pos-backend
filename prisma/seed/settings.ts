@@ -53,6 +53,10 @@ export async function seedSettings() {
       value: 2,
     },
     {
+      key: "classicUi",
+      value: true,
+    },
+    {
       key: "parcelPriceInclusive",
       value: true,
     },

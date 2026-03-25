@@ -17,11 +17,20 @@ export async function createUser(input: {
     throw new Error("Password must be at least 4 characters");
   }
 
+  const lastUser = await prisma.user.findFirst({
+    where: { role: input.role },
+    orderBy: { sequence: "desc" },
+    select: { sequence: true },
+  });
+
+  const sequence = (lastUser?.sequence ?? 0) + 1;
+
   const user = await prisma.user.create({
     data: {
       name: input.name.trim(),
       password: encrypt(input.password),
       role: input.role,
+      sequence,
     },
   });
 

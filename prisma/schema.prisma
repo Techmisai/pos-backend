@@ -11,13 +11,18 @@ model User {
   id       String @id @default(uuid())
   name     String
   password String
-  role     String // cashier_manager | owner | captain | kitchenUser
+  role     String // cashier_manager | owner | captain | kitchenUser | waiter
+  sequence Int?
 
   isActive  Boolean @default(true)
   isDeleted Boolean @default(false)
 
   createdAt DateTime   @default(now())
   auditLogs AuditLog[]
+
+  orderAssignments OrderAssignment[]
+
+  @@unique([role, sequence])
 }
 
 model Session {
@@ -66,8 +71,10 @@ model Order {
   id        String   @id @default(uuid())
   orderType String // DINE_IN / QO / DELIVERY
   qoType    String?
+  qoPriceMode PriceSource?
   status    String // CREATED / PREPARING / READY / COMPLETED / CANCELLED / MERGED
   tableNo   String? // optional
+  assignments OrderAssignment[]
   session   String   @default("UNKNOWN")
   createdAt DateTime @default(now())
 
@@ -346,4 +353,17 @@ model AuditLog {
   performedByUser   User?    @relation(fields: [performedByUserId], references: [id])
 
   @@index([performedByUserId])
+}
+
+model OrderAssignment {
+  id      String @id @default(uuid())
+
+  orderId String
+  userId  String
+  role    String // CASHIER | WAITER
+
+  order Order @relation(fields: [orderId], references: [id])
+  user  User  @relation(fields: [userId], references: [id])
+
+  @@unique([orderId, role])
 }

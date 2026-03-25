@@ -54,13 +54,30 @@ export async function calculateBillAmounts({
 
   let serviceCharge = 0;
 
-  if (order.orderType === "DINE_IN" && order.tableNo && standardServiceCharge.enabled) {
-    const table = await prisma.table.findFirst({
-      where: { name: order.tableNo },
-    });
+  if (
+    standardServiceCharge.enabled &&
+    (
+      (order.orderType === "DINE_IN" && order.tableNo) ||
+      order.qoPriceMode === "PREMIUM"
+    )
+  ) {
+    let isPremium = false;
 
-    if (table?.isPremium) {
-      const percentAmount = (subtotal * standardServiceCharge.percent) / 100;
+    if (order.orderType === "DINE_IN") {
+      const table = await prisma.table.findFirst({
+        where: { name: order.tableNo },
+      });
+
+      isPremium = table?.isPremium ?? false;
+    }
+
+    if (order.qoPriceMode === "PREMIUM") {
+      isPremium = true;
+    }
+
+    if (isPremium) {
+      const percentAmount =
+        (subtotal * standardServiceCharge.percent) / 100;
 
       serviceCharge =
         standardServiceCharge.minimum === 0

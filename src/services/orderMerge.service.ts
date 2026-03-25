@@ -39,9 +39,9 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
       throw new Error("External orders cannot be merged");
     }
 
-    if (target.orderType !== "DINE_IN") {
-      throw new Error("Merge target must be DINE_IN");
-    }
+    // if (target.orderType !== "DINE_IN") {
+    //   throw new Error("Merge target must be DINE_IN");
+    // }
 
     if (source.orderType === "DELIVERY") {
       throw new Error("Delivery orders cannot be merged");
@@ -182,6 +182,11 @@ export async function mergeOrders(sourceOrderId: string, targetOrderId: string) 
         total: 0,
         status: "UNPAID",
       },
+    });
+
+    await tx.order.update({
+      where: { id: target.id },
+      data: { status: ORDER_STATUS.BILLING },
     });
 
     for (const addon of mergedAddons) {
