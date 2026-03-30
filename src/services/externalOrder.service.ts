@@ -1,6 +1,7 @@
 import { prisma } from "../db/prisma";
 import { ORDER_STATUS } from "../constants";
 import { pushOutbox } from "../sync/outbox";
+import { getNextOrderSequence } from "../utils/getNextOrderSequence";
 
 type ExternalOrderItem = {
   externalItemId: string;
@@ -49,12 +50,15 @@ export async function createExternalOrder(
       mappings.set(item.externalItemId, map.menuItemId);
     }
 
+    const sequence = await getNextOrderSequence(tx);
+
     const order = await tx.order.create({
       data: {
         orderType: "DELIVERY",
         status: ORDER_STATUS.CREATED,
         source,
         externalOrderId,
+        sequence,
       },
     });
 

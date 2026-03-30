@@ -77,6 +77,7 @@ model Order {
   assignments OrderAssignment[]
   session   String   @default("UNKNOWN")
   createdAt DateTime @default(now())
+  sequence  Int
 
   source                   OrderSource @default(POS)
   externalOrderId          String?
@@ -113,14 +114,15 @@ enum PriceSource {
 model OrderItem {
   id         String @id @default(uuid())
   orderId    String
-  menuItemId String
+  menuItemId String?
+  customName String?
   qty        Int
   price      Int
   isParcelOrigin Boolean @default(false)
   priceSource    PriceSource @default(NORMAL)
 
-  order    Order    @relation(fields: [orderId], references: [id])
-  menuItem MenuItem @relation(fields: [menuItemId], references: [id])
+  order    Order?    @relation(fields: [orderId], references: [id])
+  menuItem MenuItem? @relation(fields: [menuItemId], references: [id])
 
   kitchenItems KitchenItem[]
 

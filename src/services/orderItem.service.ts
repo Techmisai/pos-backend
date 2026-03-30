@@ -41,6 +41,7 @@ export async function addItemToOrder(input: AddItemInput) {
     data: {
       orderId: input.orderId,
       menuItemId: input.menuItemId,
+      customName: "",
       qty: input.qty,
       price: input.price,
       isParcelOrigin: Boolean(input.isParcelOrigin),

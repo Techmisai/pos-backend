@@ -24,6 +24,16 @@ export async function generateOrderReceipt(
       items: {
         include: { menuItem: true },
       },
+      assignments: {
+        include: {
+          user: {
+            select: {
+              name: true,
+              sequence: true,
+            },
+          },
+        },
+      },
       bills: {
         where: { status: { not: "CANCELLED" } },
         orderBy: { createdAt: "desc" },
@@ -31,9 +41,9 @@ export async function generateOrderReceipt(
         include: {
           payments: true,
           addons: {
-            include: { type: true }
-          }
-        }
+            include: { type: true },
+          },
+        },
       },
     },
   });
@@ -55,7 +65,7 @@ export async function generateOrderReceipt(
     SETTINGS_DEFAULTS.receipt
   );
 
-  const text = buildOrderInvoiceText(order, receipt);
+  const text = buildOrderInvoiceText(order as any, receipt);
 
   res.setHeader("Content-Type", "text/plain; charset=utf-8");
   res.setHeader("X-Receipt-Type", "ORDER");
@@ -77,12 +87,9 @@ function formatItemLine(
   width = 32
 ) {
   const total = qty * price;
-
   const left = `${name} ${qty}x`;
   const right = `₹${total}`;
-
   const space = Math.max(1, width - left.length - right.length);
-
   return left + " ".repeat(space) + right;
 }
 
@@ -96,24 +103,28 @@ function groupItems(
       i.menuItemId,
       i.price,
       i.isParcelOrigin ? 1 : 0,
-      i.priceSource ?? "NORMAL"
+      i.priceSource ?? "NORMAL",
     ].join("|");
 
     if (!map.has(key)) map.set(key, []);
     map.get(key)!.push(i);
   }
 
-  return Array.from(map.values()).map(rows => {
+  return Array.from(map.values()).map((rows) => {
     const qty = rows.reduce((s, r) => s + r.qty, 0);
     return {
       item: rows[0],
-      qty
+      qty,
     };
   });
 }
 
 export function buildOrderInvoiceText(
   order: Order & {
+    assignments: {
+      role: string;
+      user: { name: string; sequence: number };
+    }[];
     items: (OrderItem & { menuItem: MenuItem })[];
     bills: (Bill & {
       payments: Payment[];
@@ -129,6 +140,14 @@ export function buildOrderInvoiceText(
   const money = (v: number) => `₹${v}`;
   const bill = order.bills[0] ?? null;
 
+  const waiter = order.assignments.find(
+    (a) => a.role === "WAITER"
+  );
+
+  const cashier = order.assignments.find(
+    (a) => a.role === "CASHIER"
+  );
+
   const lines: string[] = [];
 
   if (receipt.header) {
@@ -143,7 +162,7 @@ export function buildOrderInvoiceText(
   lines.push(center("ORDER INVOICE"));
   lines.push("--------------------------------");
 
-  lines.push(`Order: ${order.id.slice(-6)}`);
+  lines.push(`Order: ${order.id.slice(-6)} - ${order.sequence}`);
 
   if (order.orderType === "QO" && order.qoType) {
     lines.push(`Type: QO (${order.qoType})`);
@@ -152,26 +171,37 @@ export function buildOrderInvoiceText(
   }
 
   if (order.tableNo) lines.push(`Table: ${order.tableNo}`);
-  lines.push(`Status: ${order.status}`);
   lines.push(`Date: ${order.createdAt.toLocaleString()}`);
+
+  if (waiter?.user) {
+    lines.push(
+      `Waiter: ${waiter.user.name} (${waiter.user.sequence})`
+    );
+  }
+
+  if (cashier?.user) {
+    lines.push(
+      `Cashier: ${cashier.user.name} (${cashier.user.sequence})`
+    );
+  }
 
   lines.push("--------------------------------");
 
-  const dineItems = order.items.filter(i => !i.isParcelOrigin);
-  const parcelItems = order.items.filter(i => i.isParcelOrigin);
+  const dineItems = order.items.filter((i) => !i.isParcelOrigin);
+  const parcelItems = order.items.filter((i) => i.isParcelOrigin);
 
   let foodTotal = 0;
 
   if (dineItems.length) {
-    lines.push("DINE IN");
-    lines.push("--------------------------------");
-
-    for (const g of groupItems(dineItems)) {
+    for (const g of groupItems(dineItems as any)) {
       const total = g.qty * g.item.price;
       foodTotal += total;
+
       lines.push(
         formatItemLine(
-          g.item.menuItem.name,
+          g.item.menuItem?.name ??
+            g.item.customName ??
+            "Custom Item",
           g.qty,
           g.item.price
         )
@@ -185,12 +215,15 @@ export function buildOrderInvoiceText(
     lines.push("PARCEL");
     lines.push("--------------------------------");
 
-    for (const g of groupItems(parcelItems)) {
+    for (const g of groupItems(parcelItems as any)) {
       const total = g.qty * g.item.price;
       foodTotal += total;
+
       lines.push(
         formatItemLine(
-          g.item.menuItem.name,
+          g.item.menuItem?.name ??
+            g.item.customName ??
+            "Custom Item",
           g.qty,
           g.item.price
         )
@@ -211,7 +244,10 @@ export function buildOrderInvoiceText(
     for (const a of bill.addons) {
       const total = a.quantity * a.amount;
       addonTotal += total;
-      lines.push(`${a.type.name} x${a.quantity}  ${money(total)}`);
+
+      lines.push(
+        `${a.type.name} x${a.quantity}  ${money(total)}`
+      );
     }
   }
 
@@ -230,14 +266,19 @@ export function buildOrderInvoiceText(
 
   if (bill && receipt.showGstBreakup && bill.gstRate > 0) {
     const taxable = bill.subtotal + bill.parcelCharge;
+
     lines.push("--------------------------------");
     lines.push(`Taxable: ${money(taxable)}`);
 
     const cgst = Math.floor(bill.gstAmount / 2);
     const sgst = bill.gstAmount - cgst;
 
-    lines.push(`CGST (${bill.gstRate / 2}%): ${money(cgst)}`);
-    lines.push(`SGST (${bill.gstRate / 2}%): ${money(sgst)}`);
+    lines.push(
+      `CGST (${bill.gstRate / 2}%): ${money(cgst)}`
+    );
+    lines.push(
+      `SGST (${bill.gstRate / 2}%): ${money(sgst)}`
+    );
   }
 
   if (bill) {

@@ -381,6 +381,42 @@ app.post("/orders/:orderId/items", async (req, res) => {
   res.json(item);
 });
 
+app.post("/orders/:orderId/custom-items", async (req, res) => {
+  const { orderId } = req.params;
+  const { name, price, qty } = req.body;
+
+  await assertPosEditableOrder(orderId);
+
+  if (!name || !price || !qty || qty <= 0) {
+    return res.status(400).json({
+      error: "Invalid custom item input",
+    });
+  }
+
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+  });
+
+  if (!order) {
+    return res.status(404).json({
+      error: "Order not found",
+    });
+  }
+
+  const item = await prisma.orderItem.create({
+    data: {
+      orderId,
+      menuItemId: null,
+      customName: name,
+      qty,
+      price,
+      priceSource: "NORMAL",
+    },
+  });
+
+  res.json(item);
+});
+
 app.patch("/orders/items/:orderItemId/qty", async (req, res) => {
   const { orderItemId } = req.params;
   const { delta } = req.body;
@@ -401,7 +437,7 @@ app.patch("/orders/items/:orderItemId/qty", async (req, res) => {
       return res.status(404).json({ error: "Order item not found" });
     }
 
-    if (!orderItem.menuItem.isEnabled) {
+    if (orderItem.menuItem && !orderItem.menuItem.isEnabled) {
       return res.status(400).json({ error: "Menu item is disabled" });
     }
 
@@ -2790,6 +2826,73 @@ app.get("/dashboard/sales-graph", async (_req, res) => {
   res.json(graph);
 });
 
+app.get("/dashboard/employee-sales", async (_req, res) => {
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  const bills = await prisma.bill.findMany({
+    where: {
+      status: "PAID",
+      createdAt: { gte: todayStart },
+    },
+    include: {
+      order: {
+        include: {
+          assignments: {
+            include: {
+              user: {
+                select: {
+                  id: true,
+                  name: true,
+                  sequence: true,
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const employeeMap: Record<
+    string,
+    {
+      userId: string;
+      name: string;
+      sequence: number;
+      role: string;
+      totalOrders: number;
+      totalSales: number;
+    }
+  > = {};
+
+  bills.forEach((bill) => {
+    bill.order.assignments.forEach((a) => {
+      const key = `${a.user.id}_${a.role}`;
+
+      if (!employeeMap[key]) {
+        employeeMap[key] = {
+          userId: a.user.id,
+          name: a.user.name,
+          sequence: a.user.sequence ?? 0,
+          role: a.role,
+          totalOrders: 0,
+          totalSales: 0,
+        };
+      }
+
+      employeeMap[key].totalOrders += 1;
+      employeeMap[key].totalSales += bill.total;
+    });
+  });
+
+  const result = Object.values(employeeMap).sort(
+    (a, b) => b.totalSales - a.totalSales
+  );
+
+  res.json(result);
+});
+
 app.get("/dashboard/top-items", async (_req, res) => {
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
@@ -2800,6 +2903,9 @@ app.get("/dashboard/top-items", async (_req, res) => {
       order: {
         createdAt: { gte: todayStart },
         status: { not: "CANCELLED" },
+      },
+      menuItemId: {
+        not: null,
       },
     },
     _sum: {
@@ -2813,18 +2919,24 @@ app.get("/dashboard/top-items", async (_req, res) => {
 
   const menuItems = await prisma.menuItem.findMany({
     where: {
-      id: { in: items.map((i) => i.menuItemId) },
+      id: {
+        in: items.map((i) => i.menuItemId),
+      },
+    },
+    select: {
+      id: true,
+      name: true,
     },
   });
 
-  const result = items.map((i) => {
-    const menu = menuItems.find((m) => m.id === i.menuItemId);
+  const menuMap = Object.fromEntries(
+    menuItems.map((m) => [m.id, m.name])
+  );
 
-    return {
-      name: menu?.name ?? "Unknown",
-      qty: i._sum.qty ?? 0,
-    };
-  });
+  const result = items.map((i) => ({
+    name: menuMap[i.menuItemId!] ?? "Unknown",
+    qty: i._sum.qty ?? 0,
+  }));
 
   res.json(result);
 });
@@ -2918,6 +3030,18 @@ app.get("/reports/orders", async (req, res) => {
         bills: {
           where: { status: "PAID" },
         },
+        assignments: {
+          include: {
+            user: {
+              select: {
+                id: true,
+                name: true,
+                role: true,
+                sequence: true,
+              },
+            },
+          },
+        },
       },
     }),
 
@@ -2927,11 +3051,22 @@ app.get("/reports/orders", async (req, res) => {
   const data = orders.map((order) => {
     const paidBill = order.bills[0] ?? null;
 
+    const employees = order.assignments
+      .map((a) =>
+        a.user
+          ? `${a.role}: ${a.user.sequence ?? "-"} - ${a.user.name ?? "-"}`
+          : null
+      )
+      .filter(Boolean)
+      .join(", ");
+
     return {
       ...order,
+
       subtotal: paidBill?.subtotal ?? 0,
       gstAmount: paidBill?.gstAmount ?? 0,
       totalAmount: paidBill?.total ?? 0,
+      employees: employees || null,
     };
   });
 
@@ -2962,6 +3097,100 @@ app.get("/reports/orders", async (req, res) => {
       totalSales: billSummary._sum.total ?? 0,
     },
     data,
+  });
+});
+
+app.get("/reports/employee-orders", async (req, res) => {
+  const year = Number(req.query.year);
+  const month = Number(req.query.month);
+  const role = req.query.role as string | undefined;
+  const userId = req.query.userId as string | undefined;
+
+  if (!year || !month) {
+    return res.status(400).json({
+      error: "year and month are required",
+    });
+  }
+
+  const { start, end } = getMonthRange(year, month);
+
+  const whereAssignments: any = {
+    order: {
+      createdAt: {
+        gte: start,
+        lt: end,
+      },
+    },
+  };
+
+  if (role) {
+    whereAssignments.role = role;
+  }
+
+  if (userId) {
+    whereAssignments.userId = userId;
+  }
+
+  const assignments = await prisma.orderAssignment.findMany({
+    where: whereAssignments,
+    include: {
+      user: {
+        select: {
+          id: true,
+          name: true,
+          role: true,
+          sequence: true,
+        },
+      },
+      order: {
+        include: {
+          bills: {
+            where: { status: "PAID" },
+          },
+        },
+      },
+    },
+  });
+
+  const reportMap = new Map();
+
+  for (const a of assignments) {
+    const key = a.user.id;
+
+    const paidBill = a.order.bills[0];
+
+    if (!reportMap.has(key)) {
+      reportMap.set(key, {
+        userId: a.user.id,
+        name: a.user.name,
+        role: a.user.role,
+        sequence: a.user.sequence,
+        totalOrders: 0,
+        subtotal: 0,
+        gstAmount: 0,
+        totalSales: 0,
+      });
+    }
+
+    const row = reportMap.get(key);
+
+    row.totalOrders += 1;
+
+    if (paidBill) {
+      row.subtotal += paidBill.subtotal;
+      row.gstAmount += paidBill.gstAmount;
+      row.totalSales += paidBill.total;
+    }
+  }
+
+  res.json({
+    meta: {
+      year,
+      month,
+      role: role ?? null,
+      userId: userId ?? null,
+    },
+    data: Array.from(reportMap.values()),
   });
 });
 
@@ -3247,14 +3476,9 @@ app.listen(PORT, () => {
   console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);
 });
 
-// app.listen(PORT, () => {
-//   console.log(`🚀 🏁 ✅ POS backend running on port ${PORT}`);
-// });
-
-
 async function runJobsOnStartup() {
-  await runSyncOnce().catch(console.error);
-  await pollExternalOrders().catch(() => {});
+  // await runSyncOnce().catch(console.error);
+  // await pollExternalOrders().catch(() => {});
   await autoSwitchSession().catch(() => {});
   await autoCancelStaleOrders().catch(() => {});
   await autoCancelStaleKitchenTickets().catch(() => {});
@@ -3262,13 +3486,13 @@ async function runJobsOnStartup() {
 
 runJobsOnStartup();
 
-setInterval(() => {
-  runSyncOnce().catch(console.error);
-}, 15000);
+// setInterval(() => {
+//   runSyncOnce().catch(console.error);
+// }, 15000);
 
-setInterval(() => {
-  pollExternalOrders().catch(() => {});
-}, 15_000);
+// setInterval(() => {
+//   pollExternalOrders().catch(() => {});
+// }, 15_000);
 
 setInterval(() => {
   autoSwitchSession().catch(() => {});

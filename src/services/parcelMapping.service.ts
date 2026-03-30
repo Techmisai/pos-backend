@@ -1,7 +1,7 @@
 import { prisma } from "../db/prisma";
+import { getNextOrderSequence } from "../utils/getNextOrderSequence";
 
 export async function getOrCreateParcelOrder(dineInOrderId: string) {
-
   const dineIn = await prisma.order.findUnique({
     where: { id: dineInOrderId },
   });
@@ -25,12 +25,15 @@ export async function getOrCreateParcelOrder(dineInOrderId: string) {
 
   if (existing) return existing.parcelOrder;
 
+  const sequence = await getNextOrderSequence();
+
   const parcel = await prisma.order.create({
     data: {
       orderType: "QO",
       qoType: "PARCEL",
       status: "CREATED",
       session: dineIn.session,
+      sequence,
     },
   });
 

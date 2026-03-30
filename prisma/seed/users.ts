@@ -2,7 +2,7 @@ import { prisma } from "../../src/db/prisma";
 import { encrypt } from "../../src/utils/crypto";
 
 export async function seedUsers() {
-  const username = "cashier";
+  const username = "Cashier";
   const password = "1234";
 
   const existing = await prisma.user.findFirst({
@@ -19,6 +19,7 @@ export async function seedUsers() {
 
   await prisma.user.create({
     data: {
+      sequence: 1,
       name: username,
       password: encrypt(password),
       role: "cashier_manager",
