@@ -109,6 +109,12 @@ app.use("/sync", (req, res, next) => {
   next();
 });
 
+app.get("/version", (_req, res) => {
+  res.json({
+    version: "1.0.0",
+  });
+});
+
 // ───── USER MANAGEMENT ─────
 
 app.get("/users", async (_req, res) => {
