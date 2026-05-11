@@ -33,6 +33,18 @@ export async function seedMenuItems() {
 
   console.log("✅ Categories ready");
 
+  // ========== FETCH PRICE TYPES ==========
+  const priceTypes = await prisma.priceType.findMany({
+    where: { isDeleted: false },
+  });
+
+  const priceTypeMap: Record<string, string> = {};
+  priceTypes.forEach((pt) => {
+    priceTypeMap[pt.code] = pt.id;
+  });
+
+  console.log("✅ Price types ready:", Object.keys(priceTypeMap));
+
   console.log("🌱 Seeding menu items...");
 
   const items = [
@@ -110,28 +122,98 @@ export async function seedMenuItems() {
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
 
-    await prisma.menuItem.upsert({
+    // Determine session based on index
+    let session: string;
+    if (i < 20) {
+      session = SESSIONS.BREAKFAST;
+    } else if (i < 40) {
+      session = SESSIONS.LUNCH;
+    } else {
+      session = SESSIONS.DINNER;
+    }
+
+    // Create/Update menu item (ONLY with base price)
+    const menuItem = await prisma.menuItem.upsert({
       where: { serialNo: i + 1 },
-      update: {},
+      update: {
+        name: item.name,
+        price: item.price,
+        session,
+        categoryId: categoryMap[item.category],
+      },
       create: {
         serialNo: i + 1,
         name: item.name,
         price: item.price,
-        parcelPrice: Math.round(item.price * 1.2),
-        premiumPrice: Math.round(item.price * 1.3),
-        selfServicePrice: Math.round(item.price * 1.1),
-        session:
-          i < 20
-            ? SESSIONS.BREAKFAST
-            : i < 40
-            ? SESSIONS.LUNCH
-            : SESSIONS.DINNER,
+        session,
         categoryId: categoryMap[item.category],
         isEnabled: true,
         isActive: true,
         sessionOverride: false,
       },
     });
+
+    // ========== CREATE PRICE TYPE MAPPINGS ==========
+    
+    // Parcel Price (20% extra)
+    if (priceTypeMap["PARCEL"]) {
+      await prisma.menuItemPrice.upsert({
+        where: {
+          menuItemId_priceTypeId: {
+            menuItemId: menuItem.id,
+            priceTypeId: priceTypeMap["PARCEL"],
+          },
+        },
+        update: {
+          price: Math.round(item.price * 1.2),
+        },
+        create: {
+          menuItemId: menuItem.id,
+          priceTypeId: priceTypeMap["PARCEL"],
+          price: Math.round(item.price * 1.2),
+        },
+      });
+    }
+
+    // Premium Price (30% extra)
+    if (priceTypeMap["PREMIUM"]) {
+      await prisma.menuItemPrice.upsert({
+        where: {
+          menuItemId_priceTypeId: {
+            menuItemId: menuItem.id,
+            priceTypeId: priceTypeMap["PREMIUM"],
+          },
+        },
+        update: {
+          price: Math.round(item.price * 1.3),
+        },
+        create: {
+          menuItemId: menuItem.id,
+          priceTypeId: priceTypeMap["PREMIUM"],
+          price: Math.round(item.price * 1.3),
+        },
+      });
+    }
+
+    // Self Service Price (10% extra)
+    if (priceTypeMap["SELF_SERVICE"]) {
+      await prisma.menuItemPrice.upsert({
+        where: {
+          menuItemId_priceTypeId: {
+            menuItemId: menuItem.id,
+            priceTypeId: priceTypeMap["SELF_SERVICE"],
+          },
+        },
+        update: {
+          price: Math.round(item.price * 1.1),
+        },
+        create: {
+          menuItemId: menuItem.id,
+          priceTypeId: priceTypeMap["SELF_SERVICE"],
+          price: Math.round(item.price * 1.1),
+        },
+      });
+    }
   }
 
   console.log("✅ Menu items & categories seeded successfully");

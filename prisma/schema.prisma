@@ -49,9 +49,6 @@ model MenuItem {
   serialNo        Int      @unique
   name            String
   price           Int
-  parcelPrice     Int?
-  premiumPrice     Int?
-  selfServicePrice Int?
   isEnabled       Boolean  @default(true)
   isActive        Boolean  @default(true)
   sessionOverride Boolean  @default(false)
@@ -63,7 +60,7 @@ model MenuItem {
 
   externalMaps ExternalMenuMap[]
   orderItems   OrderItem[]
-
+  prices        MenuItemPrice[]
   @@index([categoryId])
 }
 
@@ -78,6 +75,10 @@ model Order {
   session   String   @default("UNKNOWN")
   createdAt DateTime @default(now())
   sequence  Int
+
+  orderMode      String?    // REGULAR, PARCEL, SELF_SERVICE, PREMIUM, etc.
+  priceTypeId    String?
+  priceType      PriceType? @relation(fields: [priceTypeId], references: [id])
 
   source                   OrderSource @default(POS)
   externalOrderId          String?
@@ -109,6 +110,8 @@ enum PriceSource {
   PARCEL
   PREMIUM
   SELF_SERVICE
+  OVERRIDE
+  CUSTOM
 }
 
 model OrderItem {
@@ -120,6 +123,7 @@ model OrderItem {
   price      Int
   isParcelOrigin Boolean @default(false)
   priceSource    PriceSource @default(NORMAL)
+  priceTypeId    String?
 
   order    Order?    @relation(fields: [orderId], references: [id])
   menuItem MenuItem? @relation(fields: [menuItemId], references: [id])
@@ -368,4 +372,38 @@ model OrderAssignment {
   user  User  @relation(fields: [userId], references: [id])
 
   @@unique([orderId, role])
+}
+
+model PriceType {
+  id          String       @id @default(cuid())
+  name        String       @unique
+  code        String       @unique
+  description String?
+  multiplier  Float        @default(1.0)
+  isActive    Boolean      @default(true)
+  isDeleted   Boolean      @default(false)
+  sortOrder   Int          @default(0)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  menuItemPrices MenuItemPrice[]
+  orders         Order[]
+
+  @@map("price_types")
+}
+
+model MenuItemPrice {
+  id          String    @id @default(cuid())
+  menuItemId  String
+  priceTypeId String
+  price       Int
+
+  menuItem    MenuItem  @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  priceType   PriceType @relation(fields: [priceTypeId], references: [id], onDelete: Cascade)
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([menuItemId, priceTypeId])
+  @@map("menu_item_prices")
 }

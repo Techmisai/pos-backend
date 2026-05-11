@@ -6,14 +6,17 @@ type AddItemInput = {
   orderId: string;
   menuItemId: string;
   qty: number;
-  price: number;
+  price?: number;              // Optional now - will be auto-calculated if not provided
   isParcelOrigin?: boolean;
-  priceSource?: "NORMAL" | "PARCEL" | "PREMIUM" | "SELF_SERVICE";
+  priceSource?: string;        // Now dynamic - can be any price type code
+  priceTypeId?: string;        // NEW: specific price type ID
 };
 
+// ========== ADD ITEM TO ORDER (UPDATED) ==========
 export async function addItemToOrder(input: AddItemInput) {
   const order = await prisma.order.findUnique({
     where: { id: input.orderId },
+    include: { priceType: true },
   });
 
   if (!order) {
@@ -33,27 +36,67 @@ export async function addItemToOrder(input: AddItemInput) {
     throw new Error("Invalid quantity");
   }
 
-  if (input.price < 0) {
-    throw new Error("Invalid price");
+  // ========== GET MENU ITEM ==========
+  const menuItem = await prisma.menuItem.findUnique({
+    where: { id: input.menuItemId },
+  });
+
+  if (!menuItem) {
+    throw new Error("Menu item not found");
   }
 
+  if (!menuItem.isEnabled) {
+    throw new Error("Menu item is disabled");
+  }
+
+  // ========== DETERMINE PRICE ==========
+  let finalPrice: number;
+  let priceSource = "NORMAL";
+  let priceTypeId: string | null = null;
+
+  if (input.price !== undefined) {
+    // Manual price override (for custom items or manager override)
+    if (input.price < 0) throw new Error("Invalid price");
+    finalPrice = input.price;
+    priceSource = input.priceSource ?? "MANUAL";
+  } else {
+    // Auto-calculate price based on order mode/price type
+    const priceInfo = await getApplicablePrice(
+      menuItem.id,
+      menuItem.price,
+      order.orderMode,
+      order.priceTypeId,
+      input.priceTypeId
+    );
+    
+    finalPrice = priceInfo.price;
+    priceSource = priceInfo.priceSource;
+    priceTypeId = priceInfo.priceTypeId;
+  }
+
+  // ========== CREATE ORDER ITEM ==========
   const item = await prisma.orderItem.create({
     data: {
       orderId: input.orderId,
       menuItemId: input.menuItemId,
       customName: "",
       qty: input.qty,
-      price: input.price,
+      price: finalPrice,
       isParcelOrigin: Boolean(input.isParcelOrigin),
-      priceSource: input.priceSource ?? "NORMAL",
+      priceSource: priceSource as any, // Cast to enum
+      priceTypeId: priceTypeId,
+    },
+    include: {
+      menuItem: { select: { name: true } },
     },
   });
 
+  // ========== AUDIT LOG ==========
   await prisma.auditLog.create({
     data: {
       action: "CREATE_ORDER_ITEM",
       entityId: item.id,
-      reason: `Order item added | orderId=${order.id} | menuItemId=${input.menuItemId} | qty=${input.qty} | price=${input.price} | parcel=${Boolean(input.isParcelOrigin)} | source=${input.priceSource ?? "NORMAL"}`,
+      reason: `Order item added | orderId=${order.id} | item=${menuItem.name} | qty=${input.qty} | price=${finalPrice} | source=${priceSource}`,
       performedByUserId: getCurrentUserId(),
     },
   });
@@ -61,6 +104,127 @@ export async function addItemToOrder(input: AddItemInput) {
   return item;
 }
 
+// ========== HELPER: Get Applicable Price ==========
+async function getApplicablePrice(
+  menuItemId: string,
+  defaultPrice: number,
+  orderMode?: string | null,
+  orderPriceTypeId?: string | null,
+  itemPriceTypeId?: string | null
+): Promise<{ price: number; priceSource: string; priceTypeId: string | null }> {
+  
+  const priceTypeIdToUse = itemPriceTypeId || orderPriceTypeId;
+  const modeToUse = orderMode;
+
+  // Try by specific priceTypeId first
+  if (priceTypeIdToUse) {
+    const menuItemPrice = await prisma.menuItemPrice.findUnique({
+      where: {
+        menuItemId_priceTypeId: {
+          menuItemId,
+          priceTypeId: priceTypeIdToUse,
+        },
+      },
+      include: { priceType: true },
+    });
+
+    if (menuItemPrice && menuItemPrice.priceType.isActive && !menuItemPrice.priceType.isDeleted) {
+      return {
+        price: menuItemPrice.price,
+        priceSource: menuItemPrice.priceType.code,
+        priceTypeId: menuItemPrice.priceType.id,
+      };
+    }
+  }
+
+  // Try by orderMode code
+  if (modeToUse && modeToUse !== "REGULAR") {
+    const menuItemPrice = await prisma.menuItemPrice.findFirst({
+      where: {
+        menuItemId,
+        priceType: {
+          code: modeToUse,
+          isActive: true,
+          isDeleted: false,
+        },
+      },
+      include: { priceType: true },
+    });
+
+    if (menuItemPrice) {
+      return {
+        price: menuItemPrice.price,
+        priceSource: menuItemPrice.priceType.code,
+        priceTypeId: menuItemPrice.priceType.id,
+      };
+    }
+  }
+
+  // Fallback to default price
+  return {
+    price: defaultPrice,
+    priceSource: "NORMAL",
+    priceTypeId: null,
+  };
+}
+
+// ========== ADD CUSTOM ITEM TO ORDER ==========
+type AddCustomItemInput = {
+  orderId: string;
+  name: string;
+  qty: number;
+  price: number;
+  isParcelOrigin?: boolean;
+};
+
+export async function addCustomItemToOrder(input: AddCustomItemInput) {
+  const order = await prisma.order.findUnique({
+    where: { id: input.orderId },
+  });
+
+  if (!order) {
+    throw new Error("Order not found");
+  }
+
+  if (
+    order.status === ORDER_STATUS.BILLING ||
+    order.status === ORDER_STATUS.COMPLETED ||
+    order.status === ORDER_STATUS.CANCELLED ||
+    order.status === ORDER_STATUS.MERGED
+  ) {
+    throw new Error("Cannot add items to completed/cancelled order");
+  }
+
+  if (!input.name?.trim()) throw new Error("Item name required");
+  if (input.qty <= 0) throw new Error("Invalid quantity");
+  if (input.price < 0) throw new Error("Invalid price");
+
+  const item = await prisma.orderItem.create({
+    data: {
+      orderId: input.orderId,
+      menuItemId: null,
+      customName: input.name.trim(),
+      qty: input.qty,
+      price: input.price,
+      isParcelOrigin: Boolean(input.isParcelOrigin),
+      priceSource: "CUSTOM",
+      priceTypeId: null,
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "CREATE_CUSTOM_ORDER_ITEM",
+      entityId: item.id,
+      reason: `Custom item added | orderId=${order.id} | name=${input.name} | qty=${input.qty} | price=${input.price}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  return item;
+}
+
+// ========== UPDATE ORDER ITEM QUANTITY (UNCHANGED - just kept for completeness) ==========
 type UpdateItemQtyInput = {
   orderItemId: string;
   delta: number;
@@ -92,7 +256,6 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
   });
 
   const cookedQty = cookedAgg._sum.qty ?? 0;
-
   const newQty = item.qty + input.delta;
 
   if (newQty < cookedQty) {
@@ -162,6 +325,46 @@ export async function updateOrderItemQty(input: UpdateItemQtyInput) {
       action: "UPDATE_ORDER_ITEM_QTY",
       entityId: updated.id,
       reason: `Order item quantity updated | orderId=${item.orderId} | delta=${input.delta} | newQty=${newQty}`,
+      performedByUserId: getCurrentUserId(),
+    },
+  });
+
+  return updated;
+}
+
+// ========== UPDATE ORDER ITEM PRICE (NEW - For manager override) ==========
+export async function updateOrderItemPrice(orderItemId: string, newPrice: number, reason?: string) {
+  if (newPrice < 0) throw new Error("Invalid price");
+
+  const item = await prisma.orderItem.findUnique({
+    where: { id: orderItemId },
+    include: { order: true, menuItem: true },
+  });
+
+  if (!item) throw new Error("Order item not found");
+
+  if (
+    item.order.status === ORDER_STATUS.BILLING ||
+    item.order.status === ORDER_STATUS.COMPLETED ||
+    item.order.status === ORDER_STATUS.CANCELLED
+  ) {
+    throw new Error("Cannot modify completed/cancelled order");
+  }
+
+  const updated = await prisma.orderItem.update({
+    where: { id: orderItemId },
+    data: {
+      price: newPrice,
+      priceSource: "OVERRIDE",
+      priceTypeId: null, // Clear price type since it's manual override
+    },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      action: "OVERRIDE_ORDER_ITEM_PRICE",
+      entityId: item.id,
+      reason: reason || `Price override: ${item.price} → ${newPrice} for ${item.menuItem?.name || item.customName}`,
       performedByUserId: getCurrentUserId(),
     },
   });
